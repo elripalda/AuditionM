@@ -28,8 +28,7 @@ Known limits:
 
 - Audition 1.5 stops listing plugins after roughly 900 entries, so on a Mac
   with many plugins you choose which makers to show.
-- The Mac menu bar shows "Wine" as the app name, and Audition's menus are
-  inside its window, not in the Mac menu bar.
+- Audition's menus are inside its window, not in the Mac menu bar.
 - What Audition paints itself (waveform, toolbar, track controls) looks as it
   did in 2004.
 - Only tested on Apple silicon. The app needs Rosetta, which Apple supports

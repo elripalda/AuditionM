@@ -88,7 +88,12 @@ Learned from real use:
 - Audition 1.5 faults in its own code and exits through its "Shutting Down"
   dialog when asked to record while the Mac has no input device. The app warns
   at startup when there is none.
-- The Mac menu bar shows "Wine" as the app name; cause not yet known.
+- The name macOS shows: Wine starts itself again from `lib/wine/x86_64-unix`,
+  so macOS would call the running Audition "wine". The launcher sets
+  `CFProcessPath` to the session bundle's executable, and a copy of the
+  Info.plist sits beside the real loader. CI prints the name macOS registers
+  and the menu bar title; both read "AuditionM" there. Not yet confirmed on a
+  user's Mac.
 - The Option-key maintenance menu, the Dock name and icon, and the maker
   chooser window have not been confirmed on a real Mac.
 - The report summary reads only `wine.log`; a failed run may be in
