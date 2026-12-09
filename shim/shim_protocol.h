@@ -22,6 +22,9 @@ enum shim_call {
     SHIM_CALL_SET_MENU,
     SHIM_CALL_WAIT_EVENT,
     SHIM_CALL_SET_WINDOW_COLOR,
+    SHIM_CALL_OPEN_BEGIN,
+    SHIM_CALL_OPEN_POLL,
+    SHIM_CALL_OPEN_CANCEL,
     SHIM_CALL_COUNT
 };
 
@@ -83,6 +86,48 @@ struct shim_window_color {
     uint32_t hwnd; /* the window's Windows handle */
     uint32_t rgb;  /* 0x00BBGGRR, as Windows writes colours */
     uint32_t reserved[2];
+};
+
+/*
+ * The Mac's own file window, in place of the Windows one, for choosing files
+ * to open. SHIM_CALL_OPEN_BEGIN shows it and returns at once; the Windows
+ * half keeps its program's windows alive and asks with SHIM_CALL_OPEN_POLL
+ * until the person has chosen or cancelled.
+ *
+ * The request is text, one setting per line, UTF-8:
+ *
+ *   title <TAB> text for the top of the window
+ *   folder <TAB> the folder to start in, as a Mac path
+ *   multiple <TAB> 1 if several files may be chosen
+ *   index <TAB> which file type is chosen at first, counted from 1
+ *   filter <TAB> description <TAB> patterns     (once per file type, e.g. "*.wav;*.aif")
+ *
+ * The answer is the chosen files as Mac paths, one per line.
+ */
+struct shim_open_begin {
+    uint32_t text;   /* in:  address of the request */
+    uint32_t length; /* in:  its size in bytes */
+    uint32_t owner;  /* in:  Windows handle of the window that asked */
+    uint32_t token;  /* out: names this request in the calls below */
+};
+
+struct shim_open_poll {
+    uint32_t token;        /* in */
+    uint32_t buffer;       /* in:  address of room for the answer */
+    uint32_t capacity;     /* in:  size of that room in bytes */
+    uint32_t state;        /* out: SHIM_OPEN_* */
+    uint32_t length;       /* out: bytes written, or bytes needed with SHIM_OPEN_TOO_SMALL */
+    uint32_t filter_index; /* out: the file type chosen, counted from 1 */
+};
+
+#define SHIM_OPEN_RUNNING 0
+#define SHIM_OPEN_CHOSEN 1
+#define SHIM_OPEN_CANCELLED 2
+#define SHIM_OPEN_TOO_SMALL 3 /* ask again with more room; the answer is kept */
+
+struct shim_open_cancel {
+    uint32_t token;
+    uint32_t reserved;
 };
 
 #endif

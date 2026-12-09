@@ -69,7 +69,7 @@ fi
 
 echo "==> Stand-in program"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -static-libgcc \
-    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32
+    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32 -lcomdlg32
 
 echo "==> Windows environment"
 "$LAUNCH" --no-launch
@@ -200,7 +200,9 @@ awk 'BEGIN { for (i = 1; i <= 1200; i++) printf "Plugin %04d\t%s\n", i, (i <= 60
     >"$T/data/plugin-groups.txt"
 WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 : >"$T/app.log"
-MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=120 MENUAPP_PLUGINS=1200 \
+: >"$T/open-reply.txt"
+MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
+    AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" \
     "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run.log" 2>&1 &
 RUN_PID=$!
 wait_for '^LAYOUT' "$T/app.log" 60
@@ -217,6 +219,37 @@ ui "click menu item \"Plugin 0700\" of menu \"Beta Sound\" of menu item \"Beta S
 wait_for 'COMMAND id=1699 source=0' "$T/app.log" 15
 echo "    choosing Plugin 0700 under its maker sent the program its own command"
 grep 'sorted into' "$T/run.log" | tail -n 1 | cut -c1-160 | sed 's/^/    /' || true
+
+echo "==> Open shows the Mac file window and hands the program what was chosen"
+grep 'Open and Insert use' "$T/logs/shim.log" | tail -n 1 | sed 's/^/    /'
+mkdir -p "$T/sounds"
+printf 'RIFF' >"$T/sounds/one test.wav"
+printf 'RIFF' >"$T/sounds/two.wav"
+# The Mac half answers by itself after three seconds with the files named here.
+printf '%s\n' "$T/sounds/one test.wav" >"$T/open-reply.txt"
+ui 'click menu item "Open..." of menu "File" of menu bar item "File" of menu bar 1' >/dev/null
+sleep 2
+screencapture -x "$SHOTS/4-open-window.png" || true
+wait_for '^OPEN ' "$T/app.log" 25
+OPENED="$(grep '^OPEN ' "$T/app.log" | tail -n 1 | tr -d '\r')"
+echo "    $OPENED"
+grep -q 'sounds\\one test\.wav name_at=[0-9]* ext_at=[0-9]* type=1$' <<<"$OPENED"
+# The offsets must point at the name and at the extension.
+FILE="$(sed -n 's/^OPEN file=\(.*\) name_at=.*/\1/p' <<<"$OPENED")"
+NAME_AT="$(sed -n 's/.* name_at=\([0-9]*\) .*/\1/p' <<<"$OPENED")"
+EXT_AT="$(sed -n 's/.* ext_at=\([0-9]*\) .*/\1/p' <<<"$OPENED")"
+[ "${FILE:$NAME_AT}" = "one test.wav" ]
+[ "${FILE:$EXT_AT}" = "wav" ]
+
+printf '%s\n%s\n' "$T/sounds/one test.wav" "$T/sounds/two.wav" >"$T/open-reply.txt"
+ui 'click menu item "Open Several..." of menu "File" of menu bar item "File" of menu bar 1' >/dev/null
+wait_for '^OPENSEVERAL ' "$T/app.log" 25
+OPENED="$(grep '^OPENSEVERAL ' "$T/app.log" | tail -n 1 | tr -d '\r')"
+echo "    $OPENED"
+grep -q 'sounds|one test\.wav|two\.wav name_at=' <<<"$OPENED"
+grep 'file window' "$T/run.log" | tail -n 4 | cut -c1-160 | sed 's/^/    /' || true
+sleep 1
+
 ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
 wait_for '^EXIT' "$T/app.log" 15
 wait "$RUN_PID" || true

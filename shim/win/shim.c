@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "../shim_protocol.h"
+#include "shim_internal.h"
 
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -65,7 +66,7 @@ static char dump_path[MAX_PATH];
 /* Logging                                                                    */
 /* ------------------------------------------------------------------------ */
 
-static void shim_log(const char *format, ...) {
+void shim_log(const char *format, ...) {
     char line[600];
     int used;
     DWORD written;
@@ -90,7 +91,7 @@ static void shim_log(const char *format, ...) {
     }
 }
 
-static BOOL env_is_set(const char *name) {
+BOOL shim_env_is_set(const char *name) {
     char value[8];
     DWORD n = GetEnvironmentVariableA(name, value, sizeof(value));
     return n > 0 && !(n == 1 && value[0] == '0');
@@ -125,11 +126,15 @@ static BOOL unix_init(void) {
     return TRUE;
 }
 
-static LONG unix_call(unsigned int code, void *args) {
+LONG shim_unix_call(unsigned int code, void *args) {
     if (unix_dispatch == NULL) {
         return (LONG)0xC00000BBL; /* STATUS_NOT_SUPPORTED */
     }
     return unix_dispatch(unix_handle, code, args);
+}
+
+BOOL shim_has_mac_half(void) {
+    return unix_dispatch != NULL;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -337,7 +342,7 @@ static void push_menu(DWORD reply_to) {
     args.text = (uint32_t)(UINT_PTR)menu_text;
     args.length = (uint32_t)menu_len;
     args.reply_to = reply_to;
-    unix_call(SHIM_CALL_SET_MENU, &args);
+    shim_unix_call(SHIM_CALL_SET_MENU, &args);
 }
 
 /*
@@ -580,7 +585,7 @@ static BOOL CALLBACK colour_proc(HWND hwnd, LPARAM lparam) {
         args.rgb = (uint32_t)colour;
         entry->colour = colour;
         shim_log("window %p colour %06lx", (void *)hwnd, (unsigned long)colour);
-        unix_call(SHIM_CALL_SET_WINDOW_COLOR, &args);
+        shim_unix_call(SHIM_CALL_SET_WINDOW_COLOR, &args);
     }
     return TRUE;
 }
@@ -655,8 +660,9 @@ static DWORD WINAPI shim_thread(void *unused) {
         memset(&hello, 0, sizeof(hello));
         hello.version = SHIM_PROTOCOL_VERSION;
         hello.flags = tint_title_bars ? 0 : SHIM_HELLO_NO_TINT;
-        unix_call(SHIM_CALL_HELLO, &hello);
+        shim_unix_call(SHIM_CALL_HELLO, &hello);
         shim_log("started, Mac half version %u", hello.reply_version);
+        open_file_install();
     } else {
         shim_log("started without a Mac half (not running under Wine)");
     }
@@ -669,7 +675,7 @@ static DWORD WINAPI shim_thread(void *unused) {
         memset(&event, 0, sizeof(event));
         event.timeout_ms = TICK_MS;
         if (on_wine) {
-            status = unix_call(SHIM_CALL_WAIT_EVENT, &event);
+            status = shim_unix_call(SHIM_CALL_WAIT_EVENT, &event);
             if (status != STATUS_OK && status != 0x102 /* STATUS_TIMEOUT */) {
                 Sleep(TICK_MS); /* never spin if the gate misbehaves */
             }
@@ -725,8 +731,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         if (GetEnvironmentVariableA("AUDITIONM_MENU_DUMP", dump_path, sizeof(dump_path)) == 0) {
             dump_path[0] = 0;
         }
-        hide_window_menu = !env_is_set("AUDITIONM_KEEP_WINDOW_MENU");
-        tint_title_bars = !env_is_set("AUDITIONM_NO_TITLE_TINT");
+        hide_window_menu = !shim_env_is_set("AUDITIONM_KEEP_WINDOW_MENU");
+        tint_title_bars = !shim_env_is_set("AUDITIONM_NO_TITLE_TINT");
 
         thread = CreateThread(NULL, 0, shim_thread, NULL, 0, NULL);
         if (thread != NULL) {

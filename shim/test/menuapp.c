@@ -19,6 +19,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <commdlg.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,7 @@
 
 #define ID_NEW 101
 #define ID_OPEN 102
+#define ID_OPEN_SEVERAL 103
 #define ID_EXIT 199
 #define ID_RECENT_FIRST 201
 #define ID_UNDO 301
@@ -45,7 +47,7 @@ static HMENU recent_menu;
 static int recent_fills;
 
 static void note(const char *format, ...) {
-    char line[400];
+    char line[1500];
     int used;
     DWORD written;
     va_list args;
@@ -82,6 +84,7 @@ static HMENU build_menu(int plugins) {
 
     AppendMenuA(file, MF_STRING, ID_NEW, "&New\tCtrl+N");
     AppendMenuA(file, MF_STRING, ID_OPEN, "&Open...\tCtrl+O");
+    AppendMenuA(file, MF_STRING, ID_OPEN_SEVERAL, "Open &Several...");
     AppendMenuA(file, MF_SEPARATOR, 0, NULL);
     AppendMenuA(file, MF_POPUP, (UINT_PTR)recent_menu, "&Recent Files");
     AppendMenuA(file, MF_SEPARATOR, 0, NULL);
@@ -123,6 +126,40 @@ static void note_layout(HWND hwnd) {
          -edges.top, -edges_menu.top, client.right, client.bottom, GetMenu(hwnd) != NULL);
 }
 
+/* Asks Windows for a file to open, the way a program of that time does, and notes the answer. */
+static void choose_files(HWND hwnd, BOOL several) {
+    static char buffer[4096];
+    char joined[1200];
+    OPENFILENAMEA ofn;
+    char *part;
+    int used = 0;
+
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = "Wave files (*.wav)\0*.wav\0Text and data (*.txt;*.dat)\0*.txt;*.dat\0All files (*.*)\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buffer;
+    ofn.nMaxFile = sizeof(buffer);
+    ofn.lpstrTitle = several ? "Open several sounds" : "Open a sound";
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | (several ? OFN_ALLOWMULTISELECT : 0);
+    buffer[0] = 0;
+    if (!GetOpenFileNameA(&ofn)) {
+        note("OPEN cancelled error=%lu", CommDlgExtendedError());
+        return;
+    }
+    if (!several) {
+        note("OPEN file=%s name_at=%u ext_at=%u type=%lu", buffer, ofn.nFileOffset, ofn.nFileExtension, ofn.nFilterIndex);
+        return;
+    }
+    /* Several files come back as their folder, then each name, each ended by a zero. */
+    joined[0] = 0;
+    for (part = buffer; *part && used < (int)sizeof(joined) - 300; part += strlen(part) + 1) {
+        used += snprintf(joined + used, sizeof(joined) - (size_t)used, "%s%s", used ? "|" : "", part);
+    }
+    note("OPENSEVERAL parts=%s name_at=%u", joined, ofn.nFileOffset);
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
         case WM_INITMENUPOPUP: {
@@ -146,7 +183,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             UINT id = LOWORD(wparam);
             /* source 0 = a menu item, 1 = the program's own keyboard shortcut */
             note("COMMAND id=%u source=%u", id, (unsigned)HIWORD(wparam));
-            if (id == ID_NEW) {
+            if (id == ID_OPEN || id == ID_OPEN_SEVERAL) {
+                choose_files(hwnd, id == ID_OPEN_SEVERAL);
+            } else if (id == ID_NEW) {
                 dirty = TRUE;
             } else if (id == ID_LOOP) {
                 looping = !looping;

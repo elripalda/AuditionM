@@ -764,6 +764,261 @@ static BOOL isMine(NSMenuItem *item) {
 @end
 
 /* ------------------------------------------------------------------------ */
+/* The Mac file window for choosing files to open                             */
+/* ------------------------------------------------------------------------ */
+
+@interface AMOpenRequest : NSObject
+@property(nonatomic) uint32_t token;
+@property(nonatomic) uint32_t owner;
+@property(nonatomic, copy) NSString *title;
+@property(nonatomic, copy) NSString *folder;
+@property(nonatomic) BOOL multiple;
+@property(nonatomic) NSUInteger filterIndex; /* counted from 1 */
+@property(nonatomic, strong) NSMutableArray<NSString *> *filterNames;
+@property(nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *filterTypes; /* file extensions; none = any file */
+@property(nonatomic, strong) NSOpenPanel *panel;
+@property(nonatomic, copy) NSString *forcedAnswer; /* tests only */
+/* Set on the main thread, read on the Windows thread that asked; both hold open_lock. */
+@property(nonatomic) uint32_t state;
+@property(nonatomic, copy) NSString *answer;
+@end
+
+@implementation AMOpenRequest
+@end
+
+static pthread_mutex_t open_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, AMOpenRequest *> *open_requests;
+static uint32_t open_next_token;
+
+@interface AMShim (OpenWindow)
+- (void)showOpenWindow:(AMOpenRequest *)request;
+@end
+
+@implementation AMShim (OpenWindow)
+
+- (void)applyOpenFilter:(AMOpenRequest *)request {
+    NSArray<NSString *> *types = @[];
+    if (request.filterIndex >= 1 && request.filterIndex <= request.filterTypes.count) {
+        types = request.filterTypes[request.filterIndex - 1];
+    }
+/* Extensions say exactly what the Windows program asked for; the newer way wants registered types. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    request.panel.allowedFileTypes = types.count > 0 ? types : nil;
+#pragma clang diagnostic pop
+}
+
+- (void)openFilterChanged:(NSPopUpButton *)sender {
+    AMOpenRequest *request;
+    pthread_mutex_lock(&open_lock);
+    request = open_requests[@((uint32_t)sender.tag)];
+    pthread_mutex_unlock(&open_lock);
+    if (request != nil) {
+        request.filterIndex = (NSUInteger)sender.indexOfSelectedItem + 1;
+        [self applyOpenFilter:request];
+    }
+}
+
+- (void)showOpenWindow:(AMOpenRequest *)request {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = request.multiple;
+    panel.resolvesAliases = YES;
+    if (request.title.length > 0) {
+        panel.message = request.title;
+    }
+    if (request.folder.length > 0) {
+        panel.directoryURL = [NSURL fileURLWithPath:request.folder isDirectory:YES];
+    }
+    request.panel = panel;
+
+    /* The program's list of file types, as a pop-up under the file list. */
+    if (request.filterNames.count > 1) {
+        NSTextField *label = [NSTextField labelWithString:@"File type:"];
+        NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        for (NSString *name in request.filterNames) {
+            /* Added through the menu: the button's own method drops an entry whose title repeats. */
+            [popup.menu addItem:[[NSMenuItem alloc] initWithTitle:name action:NULL keyEquivalent:@""]];
+        }
+        [popup selectItemAtIndex:(NSInteger)request.filterIndex - 1];
+        popup.tag = (NSInteger)request.token;
+        popup.target = self;
+        popup.action = @selector(openFilterChanged:);
+        NSStackView *row = [NSStackView stackViewWithViews:@[ label, popup ]];
+        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        row.spacing = 8;
+        row.edgeInsets = NSEdgeInsetsMake(10, 16, 10, 16);
+        NSSize fit = row.fittingSize;
+        row.frame = NSMakeRect(0, 0, MAX(fit.width, 360), MAX(fit.height, 44));
+        panel.accessoryView = row;
+        panel.accessoryViewDisclosed = YES;
+    }
+    [self applyOpenFilter:request];
+
+    [NSApp activateIgnoringOtherApps:YES];
+    [panel beginWithCompletionHandler:^(NSModalResponse response) {
+      NSMutableArray<NSString *> *paths = [NSMutableArray array];
+      if (response == NSModalResponseOK) {
+          for (NSURL *url in panel.URLs) {
+              if (url.path.length > 0) {
+                  [paths addObject:url.path];
+              }
+          }
+      }
+      pthread_mutex_lock(&open_lock);
+      if (request.forcedAnswer != nil) {
+          request.answer = request.forcedAnswer;
+          request.state = SHIM_OPEN_CHOSEN;
+      } else if (paths.count > 0) {
+          request.answer = [paths componentsJoinedByString:@"\n"];
+          request.state = SHIM_OPEN_CHOSEN;
+      } else {
+          request.state = SHIM_OPEN_CANCELLED;
+      }
+      pthread_mutex_unlock(&open_lock);
+      request.panel = nil;
+      mac_log(@"file window closed: %@", paths.count > 0 || request.forcedAnswer != nil ? @"files chosen" : @"cancelled");
+    }];
+    mac_log(@"file window shown (%lu file types, %@)", (unsigned long)request.filterNames.count,
+            request.multiple ? @"several files allowed" : @"one file");
+
+    /* For the automated test: answer by itself after a moment, as if the files named in this file had been chosen. */
+    const char *reply_file = getenv("AUDITIONM_TEST_OPEN_REPLY_FILE");
+    NSString *forced = reply_file != NULL ? [NSString stringWithContentsOfFile:@(reply_file) encoding:NSUTF8StringEncoding error:NULL] : nil;
+    forced = [forced stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (forced.length > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+          request.forcedAnswer = forced;
+          [panel cancel:nil];
+        });
+    }
+}
+
+@end
+
+static NTSTATUS shim_open_begin(void *args) {
+    struct shim_open_begin *begin = args;
+    const char *text = (const char *)(uintptr_t)begin->text;
+
+    begin->token = 0;
+    if (text == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    @autoreleasepool {
+        NSString *settings = [[NSString alloc] initWithBytes:text length:begin->length encoding:NSUTF8StringEncoding];
+        AMOpenRequest *request = [[AMOpenRequest alloc] init];
+        NSCharacterSet *wild = [NSCharacterSet characterSetWithCharactersInString:@"*?"];
+
+        if (settings == nil) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        request.owner = begin->owner;
+        request.filterIndex = 1;
+        request.filterNames = [NSMutableArray array];
+        request.filterTypes = [NSMutableArray array];
+        for (NSString *line in [settings componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *fields = [line componentsSeparatedByString:@"\t"];
+            if (fields.count < 2) {
+                continue;
+            }
+            NSString *key = fields[0];
+            if ([key isEqualToString:@"title"]) {
+                request.title = fields[1];
+            } else if ([key isEqualToString:@"folder"]) {
+                request.folder = fields[1];
+            } else if ([key isEqualToString:@"multiple"]) {
+                request.multiple = fields[1].intValue != 0;
+            } else if ([key isEqualToString:@"index"]) {
+                request.filterIndex = (NSUInteger)MAX(1, fields[1].integerValue);
+            } else if ([key isEqualToString:@"filter"] && fields.count >= 3) {
+                /* "*.wav;*.aif" -> wav, aif. Anything looser than a plain extension means any file. */
+                NSMutableArray<NSString *> *types = [NSMutableArray array];
+                BOOL any = NO;
+                for (NSString *raw in [fields[2] componentsSeparatedByString:@";"]) {
+                    NSString *pattern = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]].lowercaseString;
+                    if (pattern.length == 0) {
+                        continue;
+                    }
+                    NSString *extension = [pattern hasPrefix:@"*."] ? [pattern substringFromIndex:2] : nil;
+                    if (extension.length == 0 || [extension rangeOfCharacterFromSet:wild].location != NSNotFound) {
+                        any = YES;
+                    } else {
+                        [types addObject:extension];
+                    }
+                }
+                [request.filterNames addObject:fields[1]];
+                [request.filterTypes addObject:any ? @[] : types];
+            }
+        }
+        if (request.filterIndex > request.filterTypes.count) {
+            request.filterIndex = 1;
+        }
+
+        pthread_mutex_lock(&open_lock);
+        if (open_requests == nil) {
+            open_requests = [NSMutableDictionary dictionary];
+        }
+        request.token = ++open_next_token;
+        open_requests[@(request.token)] = request;
+        pthread_mutex_unlock(&open_lock);
+        begin->token = request.token;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [[AMShim shared] showOpenWindow:request];
+        });
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS shim_open_poll(void *args) {
+    struct shim_open_poll *poll = args;
+    char *buffer = (char *)(uintptr_t)poll->buffer;
+
+    @autoreleasepool {
+        pthread_mutex_lock(&open_lock);
+        AMOpenRequest *request = open_requests[@(poll->token)];
+        if (request == nil) {
+            poll->state = SHIM_OPEN_CANCELLED;
+            poll->length = 0;
+        } else if (request.state == SHIM_OPEN_RUNNING) {
+            poll->state = SHIM_OPEN_RUNNING;
+        } else {
+            const char *bytes = request.state == SHIM_OPEN_CHOSEN ? request.answer.UTF8String : NULL;
+            size_t length = bytes ? strlen(bytes) : 0;
+            if (length > poll->capacity || (length > 0 && buffer == NULL)) {
+                poll->state = SHIM_OPEN_TOO_SMALL;
+                poll->length = (uint32_t)length;
+            } else {
+                if (length > 0) {
+                    memcpy(buffer, bytes, length);
+                }
+                poll->length = (uint32_t)length;
+                poll->state = request.state;
+                poll->filter_index = (uint32_t)request.filterIndex;
+                [open_requests removeObjectForKey:@(poll->token)];
+            }
+        }
+        pthread_mutex_unlock(&open_lock);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS shim_open_cancel(void *args) {
+    struct shim_open_cancel *cancel = args;
+    uint32_t token = cancel->token;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+      AMOpenRequest *request;
+      pthread_mutex_lock(&open_lock);
+      request = open_requests[@(token)];
+      pthread_mutex_unlock(&open_lock);
+      [request.panel cancel:nil];
+    });
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------ */
 /* Entry points for the Windows half                                          */
 /* ------------------------------------------------------------------------ */
 
@@ -855,6 +1110,9 @@ __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_fu
     shim_set_menu,
     shim_wait_event,
     shim_set_window_color,
+    shim_open_begin,
+    shim_open_poll,
+    shim_open_cancel,
 };
 
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
@@ -862,4 +1120,7 @@ __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_wo
     shim_set_menu,
     shim_wait_event,
     shim_set_window_color,
+    shim_open_begin,
+    shim_open_poll,
+    shim_open_cancel,
 };
