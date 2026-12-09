@@ -43,9 +43,8 @@ jobs:
       - name: Smoke test
         run: bash mac/ci-smoke-test.sh "dist/Audition '04.app"
 
-      # The plugin bridge is not part of the app yet, so it never blocks a release.
-      - name: Plugin bridge test (experimental)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      # Runs for releases too, so one build both tests and publishes.
+      - name: Plugin bridge test
         run: bash bridge/ci-bridge-test.sh "dist/Audition '04.app"
 
       - name: Upload build
