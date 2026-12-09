@@ -133,7 +133,8 @@ PE_LIB="$RES/wine/lib/wine/i386-windows"
 test -d "$PE_LIB"
 mkdir -p "$RES/shim"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -shared -static-libgcc \
-    -o "$WORK/auditionm.dll" "$ROOT/shim/win/shim.c" "$ROOT/shim/win/openfile.c" -luser32 -lgdi32
+    -o "$WORK/auditionm.dll" "$ROOT/shim/win/shim.c" "$ROOT/shim/win/menutext.c" "$ROOT/shim/win/redirect.c" \
+    "$ROOT/shim/win/openfile.c" "$ROOT/shim/win/popup.c" -luser32 -lgdi32
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -municode -mwindows -static-libgcc \
     -o "$RES/shim/auditionm-start.exe" "$ROOT/shim/win/start.c"
 clang -O2 -Wall -Wextra -fobjc-arc -arch x86_64 -mmacosx-version-min=10.15 -dynamiclib \

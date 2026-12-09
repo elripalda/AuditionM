@@ -35,8 +35,6 @@
 
 #define STATUS_OK 0L
 #define MEMORY_WINE_UNIX_FUNCS 1000 /* MemoryWineUnixFuncs in Wine's winternl.h */
-#define MAX_MENU_DEPTH 8
-#define MAX_MENU_ITEMS 20000
 #define TICK_MS 200
 
 typedef LONG(WINAPI *unix_dispatcher_t)(unsigned __int64 handle, unsigned int code, void *args);
@@ -56,9 +54,7 @@ static BOOL refresh_effects;
 static BOOL frame_disabled; /* a dialog has the main window disabled: its menus must not work */
 static DWORD frame_attached_at;
 
-static char *menu_text;
-static size_t menu_len, menu_cap;
-static unsigned menu_items;
+static struct shim_text bar_text; /* the menu bar as last read */
 static DWORD last_hash;
 static BOOL have_pushed;
 
@@ -98,6 +94,25 @@ BOOL shim_env_is_set(const char *name) {
     char value[8];
     DWORD n = GetEnvironmentVariableA(name, value, sizeof(value));
     return n > 0 && !(n == 1 && value[0] == '0');
+}
+
+/*
+ * Lets the program's windows work once: what a dialog's own loop does while
+ * it waits. Used while a Mac window or menu of ours is up in place of a
+ * Windows one. FALSE when the program is quitting; the notice is put back
+ * for the program's own loop to find.
+ */
+BOOL shim_serve_messages(void) {
+    MSG message;
+    while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+        if (message.message == WM_QUIT) {
+            PostQuitMessage((int)message.wParam);
+            return FALSE;
+        }
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -144,188 +159,6 @@ BOOL shim_has_mac_half(void) {
 /* Reading the menu bar                                                       */
 /* ------------------------------------------------------------------------ */
 
-static BOOL text_reserve(size_t extra) {
-    if (menu_len + extra + 1 > menu_cap) {
-        size_t wanted = (menu_cap ? menu_cap * 2 : 16384);
-        char *grown;
-        while (wanted < menu_len + extra + 1) {
-            wanted *= 2;
-        }
-        grown = menu_text ? HeapReAlloc(GetProcessHeap(), 0, menu_text, wanted) : HeapAlloc(GetProcessHeap(), 0, wanted);
-        if (grown == NULL) {
-            return FALSE;
-        }
-        menu_text = grown;
-        menu_cap = wanted;
-    }
-    return TRUE;
-}
-
-static void text_append(const char *bytes, size_t count) {
-    if (text_reserve(count)) {
-        memcpy(menu_text + menu_len, bytes, count);
-        menu_len += count;
-        menu_text[menu_len] = 0;
-    }
-}
-
-/* Appends UTF-16 text as UTF-8, with anything that would break a line turned into a space. */
-static void text_append_wide(const WCHAR *text, int count) {
-    char utf8[1600];
-    int n, i;
-
-    if (count <= 0) {
-        return;
-    }
-    n = WideCharToMultiByte(CP_UTF8, 0, text, count, utf8, sizeof(utf8), NULL, NULL);
-    for (i = 0; i < n; i++) {
-        if ((unsigned char)utf8[i] < 0x20) {
-            utf8[i] = ' ';
-        }
-    }
-    if (n > 0) {
-        text_append(utf8, (size_t)n);
-    }
-}
-
-/*
- * "&Save\tCtrl+S" -> title "Save", shortcut "Ctrl+S". A single "&" marks the
- * underlined letter and is dropped; "&&" is a real ampersand.
- */
-static void split_item_text(const WCHAR *raw, WCHAR *title, int *title_len, const WCHAR **shortcut, int *shortcut_len) {
-    int out = 0;
-    const WCHAR *p = raw;
-
-    *shortcut = NULL;
-    *shortcut_len = 0;
-    while (*p) {
-        if (*p == '\t' || *p == '\a') { /* tab, or the mark for right-aligned text */
-            *shortcut = p + 1;
-            *shortcut_len = lstrlenW(p + 1);
-            break;
-        }
-        if (*p == '&') {
-            if (p[1] == '&') {
-                title[out++] = '&';
-                p += 2;
-                continue;
-            }
-            p++;
-            continue;
-        }
-        title[out++] = *p++;
-    }
-    while (out > 0 && title[out - 1] == ' ') {
-        out--;
-    }
-    *title_len = out;
-}
-
-static void serialize_menu(HMENU menu, int depth) {
-    int count = GetMenuItemCount(menu);
-    int i;
-
-    if (count <= 0 || depth > MAX_MENU_DEPTH) {
-        return;
-    }
-    for (i = 0; i < count && menu_items < MAX_MENU_ITEMS; i++) {
-        WCHAR raw[512], title[512];
-        const WCHAR *shortcut;
-        int title_len, shortcut_len;
-        unsigned flags = 0;
-        char head[64];
-        MENUITEMINFOW info;
-
-        memset(&info, 0, sizeof(info));
-        info.cbSize = sizeof(info);
-        info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING;
-        info.dwTypeData = raw;
-        info.cch = ARRAY_SIZE(raw) - 1;
-        raw[0] = 0;
-        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info)) {
-            continue;
-        }
-        raw[ARRAY_SIZE(raw) - 1] = 0;
-        if (info.fType & MFT_OWNERDRAW) {
-            raw[0] = 0;
-        }
-        split_item_text(raw, title, &title_len, &shortcut, &shortcut_len);
-
-        if (info.fType & MFT_SEPARATOR) {
-            flags |= SHIM_ITEM_SEPARATOR;
-        }
-        if (info.fState & (MFS_DISABLED | MFS_GRAYED)) {
-            flags |= SHIM_ITEM_DISABLED;
-        }
-        if (info.fState & MFS_CHECKED) {
-            flags |= SHIM_ITEM_CHECKED;
-        }
-        if (info.fType & MFT_RADIOCHECK) {
-            flags |= SHIM_ITEM_RADIO;
-        }
-        if (info.hSubMenu != NULL) {
-            flags |= SHIM_ITEM_SUBMENU;
-        }
-        if (title_len == 0 && !(flags & SHIM_ITEM_SEPARATOR)) {
-            flags |= SHIM_ITEM_NO_TEXT;
-        }
-        /* While a dialog is up, Windows lets nobody use the window's menu. Show that. */
-        if (frame_disabled && !(flags & (SHIM_ITEM_SEPARATOR | SHIM_ITEM_SUBMENU))) {
-            flags |= SHIM_ITEM_DISABLED;
-        }
-
-        snprintf(head, sizeof(head), "%d\t%u\t%u\t%u\t", depth, flags, info.hSubMenu ? 0u : (unsigned)info.wID,
-                 (unsigned)(UINT_PTR)info.hSubMenu);
-        text_append(head, strlen(head));
-        text_append_wide(title, title_len);
-        text_append("\t", 1);
-        text_append_wide(shortcut, shortcut_len);
-        text_append("\n", 1);
-        menu_items++;
-
-        if (info.hSubMenu != NULL) {
-            serialize_menu(info.hSubMenu, depth + 1);
-        }
-    }
-}
-
-/* The command of the first plain item, anywhere below this menu, that has this title. 0 if none. */
-static UINT command_titled(HMENU menu, const WCHAR *wanted, int depth) {
-    int count = GetMenuItemCount(menu);
-    int i;
-
-    for (i = 0; i < count && depth <= MAX_MENU_DEPTH; i++) {
-        WCHAR raw[512], title[512];
-        const WCHAR *shortcut;
-        int title_len, shortcut_len;
-        MENUITEMINFOW info;
-
-        memset(&info, 0, sizeof(info));
-        info.cbSize = sizeof(info);
-        info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING;
-        info.dwTypeData = raw;
-        info.cch = ARRAY_SIZE(raw) - 1;
-        raw[0] = 0;
-        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info)) {
-            continue;
-        }
-        raw[ARRAY_SIZE(raw) - 1] = 0;
-        if (info.hSubMenu != NULL) {
-            UINT found = command_titled(info.hSubMenu, wanted, depth + 1);
-            if (found != 0) {
-                return found;
-            }
-            continue;
-        }
-        split_item_text(raw, title, &title_len, &shortcut, &shortcut_len);
-        title[title_len] = 0;
-        if (title_len > 0 && lstrcmpiW(title, wanted) == 0) {
-            return info.wID;
-        }
-    }
-    return 0;
-}
-
 /*
  * When the launcher has just changed the set of Mac plugins, the program has
  * to look at its plugin folders again; in Audition that is Effects > Refresh
@@ -343,7 +176,7 @@ static void refresh_effects_once(void) {
         return;
     }
     done = TRUE;
-    command = GetMenu(frame) ? command_titled(GetMenu(frame), L"Refresh Effects List", 0) : 0;
+    command = shim_command_titled(GetMenu(frame), L"Refresh Effects List");
     if (command != 0) {
         shim_log("the Mac plugin list changed: choosing Refresh Effects List for the program");
         PostMessageW(frame, WM_COMMAND, MAKEWPARAM(command, 0), 0);
@@ -372,8 +205,8 @@ static void dump_menu(void) {
     if (file == INVALID_HANDLE_VALUE) {
         return;
     }
-    if (menu_len) {
-        WriteFile(file, menu_text, (DWORD)menu_len, &written, NULL);
+    if (bar_text.length) {
+        WriteFile(file, bar_text.data, (DWORD)bar_text.length, &written, NULL);
     }
     CloseHandle(file);
 }
@@ -387,31 +220,29 @@ static void push_menu(DWORD reply_to) {
     HMENU menu = (frame && IsWindow(frame)) ? GetMenu(frame) : NULL;
     DWORD hash;
     struct shim_set_menu args;
+    struct shim_menu_stats stats;
 
-    menu_len = 0;
-    menu_items = 0;
+    bar_text.length = 0;
     frame_disabled = menu != NULL && !IsWindowEnabled(frame);
-    if (!text_reserve(1)) {
+    if (!shim_text_room(&bar_text, 1)) {
         return;
     }
-    menu_text[0] = 0;
-    if (menu != NULL) {
-        serialize_menu(menu, 0);
-    }
-    hash = hash_bytes(menu_text, menu_len);
+    bar_text.data[0] = 0;
+    shim_menu_to_text(menu, &bar_text, frame_disabled, &stats);
+    hash = hash_bytes(bar_text.data, bar_text.length);
     if (!reply_to && have_pushed && hash == last_hash) {
         return;
     }
     if (hash != last_hash || !have_pushed) {
-        shim_log("menu bar: %u items, %u bytes", menu_items, (unsigned)menu_len);
+        shim_log("menu bar: %u items, %u bytes", stats.items, (unsigned)bar_text.length);
         dump_menu();
     }
     last_hash = hash;
     have_pushed = TRUE;
 
     memset(&args, 0, sizeof(args));
-    args.text = (uint32_t)(UINT_PTR)menu_text;
-    args.length = (uint32_t)menu_len;
+    args.text = (uint32_t)(UINT_PTR)bar_text.data;
+    args.length = (uint32_t)bar_text.length;
     args.reply_to = reply_to;
     shim_unix_call(SHIM_CALL_SET_MENU, &args);
 }
@@ -742,6 +573,7 @@ static DWORD WINAPI shim_thread(void *unused) {
         shim_unix_call(SHIM_CALL_HELLO, &hello);
         shim_log("started, Mac half version %u", hello.reply_version);
         open_file_install();
+        popup_install();
     } else {
         shim_log("started without a Mac half (not running under Wine)");
     }

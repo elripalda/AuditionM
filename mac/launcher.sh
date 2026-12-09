@@ -1030,6 +1030,10 @@ prepare_shim() {
     if [ -f "$DATA_DIR/.classic-open-window" ]; then
         export AUDITIONM_CLASSIC_OPEN=1
     fi
+    # Right-click menus drawn the Windows way instead of as Mac menus.
+    if [ -f "$DATA_DIR/.classic-popup-menus" ]; then
+        export AUDITIONM_CLASSIC_POPUPS=1
+    fi
     return 0
 }
 

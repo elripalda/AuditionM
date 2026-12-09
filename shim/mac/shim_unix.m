@@ -115,6 +115,25 @@ static uint32_t next_serial;
 @implementation AMNode
 @end
 
+/* A right-click menu the Windows half has asked to have shown as a Mac menu. */
+@interface AMPopupRequest : NSObject
+@property(nonatomic) uint32_t token;
+@property(nonatomic, copy) NSString *text;
+@property(nonatomic) int32_t x;
+@property(nonatomic) int32_t y;
+@property(nonatomic) uint32_t flags;
+/* The two below are set on the main thread and read on a Windows thread; both hold popup_lock. */
+@property(nonatomic) uint32_t command;
+@property(nonatomic) BOOL done;
+@end
+
+@implementation AMPopupRequest
+@end
+
+static pthread_mutex_t popup_lock = PTHREAD_MUTEX_INITIALIZER;
+static AMPopupRequest *popup_current; /* one at a time: a menu is modal */
+static uint32_t popup_next_token;
+
 /* Wine's Mac driver keeps each window's Windows handle in this property. */
 @protocol AMWineWindow
 - (void *)hwnd;
@@ -146,12 +165,15 @@ static BOOL isMine(NSMenuItem *item) {
 @property(nonatomic) NSUInteger iconResets;
 @property(nonatomic) NSUInteger shownMenus;
 @property(nonatomic, strong) NSHashTable<NSMenu *> *openMenus;
+@property(nonatomic, strong) AMPopupRequest *popupRequest; /* the right-click menu on screen, if any */
 @property(nonatomic) uint32_t settingsCommand; /* the program's own Settings command, 0 if it has none */
 @property(nonatomic, strong) NSMenuItem *settingsItem;
 @property(nonatomic, strong) NSMenuItem *settingsSeparator;
 + (AMShim *)shared;
 - (void)start;
 - (void)applyPending;
+- (NSArray<AMNode *> *)parse:(NSString *)text;
+- (void)syncMenu:(NSMenu *)menu withNodes:(NSArray<AMNode *> *)nodes insertAt:(NSInteger)start;
 - (void)setColor:(uint32_t)rgb forWindow:(uint32_t)hwnd;
 @end
 
@@ -696,6 +718,12 @@ static BOOL isMine(NSMenuItem *item) {
 /* ---- menu callbacks ------------------------------------------------------ */
 
 - (void)chosen:(NSMenuItem *)sender {
+    if (self.popupRequest != nil) {
+        pthread_mutex_lock(&popup_lock);
+        self.popupRequest.command = (uint32_t)sender.tag;
+        pthread_mutex_unlock(&popup_lock);
+        return;
+    }
     post_event(SHIM_EVENT_COMMAND, (uint32_t)sender.tag, 0, 0);
 }
 
@@ -741,7 +769,7 @@ static BOOL isMine(NSMenuItem *item) {
     struct timespec deadline;
     uint32_t serial;
 
-    if (self.syncing || handle == nil || handle.unsignedIntValue == 0) {
+    if (self.syncing || self.popupRequest != nil || handle == nil || handle.unsignedIntValue == 0) {
         return; /* a maker's submenu is ours, not the program's: its parent was brought up to date */
     }
     pthread_mutex_lock(&menu_lock);
@@ -1080,6 +1108,145 @@ static NTSTATUS shim_open_cancel(void *args) {
 }
 
 /* ------------------------------------------------------------------------ */
+/* Right-click menus as Mac menus                                             */
+/* ------------------------------------------------------------------------ */
+
+@interface AMShim (Popup)
+- (void)showPopup:(AMPopupRequest *)request;
+@end
+
+@implementation AMShim (Popup)
+
+- (NSMenuItem *)itemTitled:(NSString *)title in:(NSMenu *)menu {
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.submenu != nil) {
+            NSMenuItem *found = [self itemTitled:title in:item.submenu];
+            if (found != nil) {
+                return found;
+            }
+        } else if (!item.isSeparatorItem && [item.title isEqualToString:title]) {
+            return item;
+        }
+    }
+    return nil;
+}
+
+- (void)showPopup:(AMPopupRequest *)request {
+    NSMutableArray<AMNode *> *nodes = [[self parse:request.text] mutableCopy];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    BOOL wasSyncing = self.syncing;
+
+    menu.autoenablesItems = NO;
+    menu.delegate = self; /* shows the items' shortcuts while it is open */
+    self.popupRequest = request;
+    self.syncing = YES;
+    @try {
+        [self syncMenu:menu withNodes:nodes insertAt:0];
+    } @catch (NSException *exception) {
+        mac_log(@"right-click menu could not be built: %@", exception.reason);
+    }
+    self.syncing = wasSyncing;
+
+    /* Windows counts down from the top left of the main screen, the Mac up from its bottom left. */
+    NSRect mainScreen = NSScreen.screens.firstObject.frame;
+    NSSize size = menu.size;
+    NSPoint at = NSMakePoint(request.x, NSMaxY(mainScreen) - request.y);
+    if (request.flags & SHIM_POPUP_RIGHT) {
+        at.x -= size.width;
+    } else if (request.flags & SHIM_POPUP_CENTER) {
+        at.x -= size.width / 2;
+    }
+    if (request.flags & SHIM_POPUP_BOTTOM) {
+        at.y += size.height;
+    } else if (request.flags & SHIM_POPUP_VCENTER) {
+        at.y += size.height / 2;
+    }
+
+    /* For the automated test: choose the item named in this file by itself after a moment. */
+    const char *reply_file = getenv("AUDITIONM_TEST_POPUP_REPLY_FILE");
+    NSString *wanted = reply_file != NULL ? [NSString stringWithContentsOfFile:@(reply_file) encoding:NSUTF8StringEncoding error:NULL] : nil;
+    wanted = [wanted stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (wanted.length > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+          NSMenuItem *item = [self itemTitled:wanted in:menu];
+          if (item != nil && item.enabled) {
+              pthread_mutex_lock(&popup_lock);
+              request.command = (uint32_t)item.tag;
+              pthread_mutex_unlock(&popup_lock);
+          }
+          mac_log(@"right-click menu: the test chooses \"%@\" (%@)", wanted, item != nil ? @"found" : @"not in the menu");
+          [menu cancelTrackingWithoutAnimation];
+        });
+    }
+
+    mac_log(@"right-click menu shown (%lu items at the top level)", (unsigned long)menu.numberOfItems);
+    [menu popUpMenuPositioningItem:nil atLocation:at inView:nil];
+
+    /* The chosen item's action can arrive just after the call above returns, so finish one turn later. */
+    dispatch_async(dispatch_get_main_queue(), ^{
+      pthread_mutex_lock(&popup_lock);
+      request.done = YES;
+      pthread_mutex_unlock(&popup_lock);
+      if (self.popupRequest == request) {
+          self.popupRequest = nil;
+      }
+    });
+}
+
+@end
+
+static NTSTATUS shim_popup_begin(void *args) {
+    struct shim_popup_begin *begin = args;
+    const char *text = (const char *)(uintptr_t)begin->text;
+
+    begin->token = 0;
+    if (text == NULL || begin->length == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    @autoreleasepool {
+        AMPopupRequest *request = [[AMPopupRequest alloc] init];
+        request.text = [[NSString alloc] initWithBytes:text length:begin->length encoding:NSUTF8StringEncoding];
+        if (request.text == nil) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        request.x = begin->x;
+        request.y = begin->y;
+        request.flags = begin->flags;
+        pthread_mutex_lock(&popup_lock);
+        request.token = ++popup_next_token;
+        popup_current = request;
+        pthread_mutex_unlock(&popup_lock);
+        begin->token = request.token;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [[AMShim shared] showPopup:request];
+        });
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS shim_popup_poll(void *args) {
+    struct shim_popup_poll *poll = args;
+
+    @autoreleasepool {
+        pthread_mutex_lock(&popup_lock);
+        AMPopupRequest *request = popup_current;
+        if (request == nil || request.token != poll->token) {
+            poll->done = 1;
+            poll->command = 0;
+        } else {
+            poll->done = request.done ? 1 : 0;
+            poll->command = request.command;
+            if (request.done) {
+                popup_current = nil;
+            }
+        }
+        pthread_mutex_unlock(&popup_lock);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------ */
 /* Entry points for the Windows half                                          */
 /* ------------------------------------------------------------------------ */
 
@@ -1175,6 +1342,8 @@ __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_fu
     shim_open_begin,
     shim_open_poll,
     shim_open_cancel,
+    shim_popup_begin,
+    shim_popup_poll,
 };
 
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
@@ -1185,4 +1354,6 @@ __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_wo
     shim_open_begin,
     shim_open_poll,
     shim_open_cancel,
+    shim_popup_begin,
+    shim_popup_poll,
 };

@@ -28,6 +28,8 @@
 #define ID_NEW 101
 #define ID_OPEN 102
 #define ID_OPEN_SEVERAL 103
+#define ID_POPUP_RETURNS 104
+#define ID_POPUP_POSTS 105
 #define ID_EXIT 199
 #define ID_RECENT_FIRST 201
 #define ID_UNDO 301
@@ -95,6 +97,9 @@ static HMENU build_menu(int plugins) {
     AppendMenuA(edit, MF_STRING, ID_COPY, "&Copy\tCtrl+C");
     AppendMenuA(edit, MF_SEPARATOR, 0, NULL);
     AppendMenuA(edit, MF_STRING, ID_LOOP, "&Loop Mode\tF8");
+    AppendMenuA(edit, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(edit, MF_STRING, ID_POPUP_RETURNS, "Popup Menu (returns)");
+    AppendMenuA(edit, MF_STRING, ID_POPUP_POSTS, "Popup Menu (posts)");
 
     for (i = 0; i < plugins; i++) {
         snprintf(name, sizeof(name), "Plugin %04d", i + 1);
@@ -137,6 +142,32 @@ static void note_layout(HWND hwnd) {
     /* content_top: how far below the window's top edge its content starts. */
     note("LAYOUT content_top=%ld without_menu=%ld with_menu=%ld client=%ldx%ld has_menu=%d", origin.y - window.top,
          -edges.top, -edges_menu.top, client.right, client.bottom, GetMenu(hwnd) != NULL);
+}
+
+/*
+ * Shows a right-click menu the two ways a program can ask for the answer: as
+ * the function's result, or as a WM_COMMAND posted to the window.
+ */
+static void show_popup(HWND hwnd, BOOL returns, const POINT *where) {
+    HMENU popup = CreatePopupMenu(), more = CreatePopupMenu();
+    POINT at = {220, 140};
+    UINT result;
+
+    if (where != NULL) {
+        at = *where;
+    } else {
+        ClientToScreen(hwnd, &at);
+    }
+    AppendMenuA(more, MF_STRING, 603, "Deep Item");
+    AppendMenuA(popup, MF_STRING, 601, "Cu&t\tCtrl+X");
+    AppendMenuA(popup, MF_STRING, 602, "&Copy\tCtrl+C");
+    AppendMenuA(popup, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(popup, MF_STRING, ID_LOOP, "&Loop Mode");
+    AppendMenuA(popup, MF_STRING, ID_UNDO, "&Undo");
+    AppendMenuA(popup, MF_POPUP, (UINT_PTR)more, "&More");
+    result = (UINT)TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_TOPALIGN | (returns ? TPM_RETURNCMD : 0), at.x, at.y, 0, hwnd, NULL);
+    note("POPUP result=%u at=%ld,%ld", result, at.x, at.y);
+    DestroyMenu(popup);
 }
 
 /* Asks Windows for a file to open, the way a program of that time does, and notes the answer. */
@@ -198,6 +229,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             note("COMMAND id=%u source=%u", id, (unsigned)HIWORD(wparam));
             if (id == ID_OPEN || id == ID_OPEN_SEVERAL) {
                 choose_files(hwnd, id == ID_OPEN_SEVERAL);
+            } else if (id == ID_POPUP_RETURNS || id == ID_POPUP_POSTS) {
+                show_popup(hwnd, id == ID_POPUP_RETURNS, NULL);
             } else if (id == ID_NEW) {
                 dirty = TRUE;
             } else if (id == ID_LOOP) {
@@ -205,6 +238,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             } else if (id == ID_EXIT) {
                 DestroyWindow(hwnd);
             }
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            POINT at;
+            GetCursorPos(&at);
+            show_popup(hwnd, TRUE, &at);
             return 0;
         }
 

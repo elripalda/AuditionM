@@ -220,13 +220,15 @@ awk 'BEGIN { for (i = 1; i <= 1200; i++) printf "Plugin %04d\t%s\n", i, (i <= 60
 WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 : >"$T/app.log"
 : >"$T/open-reply.txt"
+: >"$T/popup-reply.txt"
 # Audition lives in "Program Files (x86)" and may be handed a file to open:
 # start the stand-in from a path with spaces and brackets, with such an argument.
 SPACED="$T/Program Files (x86)/Stand In 1.5"
 mkdir -p "$SPACED"
 cp "$T/menuapp.exe" "$SPACED/menuapp.exe"
 MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
-    AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" AUDITIONM_REFRESH_EFFECTS=1 \
+    AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" AUDITIONM_TEST_POPUP_REPLY_FILE="$T/popup-reply.txt" \
+    AUDITIONM_REFRESH_EFFECTS=1 \
     "$LAUNCH" --shim-run "$(to_z "$SPACED/menuapp.exe")" "$(to_z "$T/a file to open.wav")" >"$T/run.log" 2>&1 &
 RUN_PID=$!
 wait_for '^ARGUMENTS' "$T/app.log" 60
@@ -249,6 +251,24 @@ ui "click menu item \"Plugin 0700\" of menu \"Beta Sound\" of menu item \"Beta S
 wait_for 'COMMAND id=1699 source=0' "$T/app.log" 15
 echo "    choosing Plugin 0700 under its maker sent the program its own command"
 grep 'sorted into' "$T/run.log" | tail -n 1 | cut -c1-160 | sed 's/^/    /' || true
+
+echo "==> Right-click menus are Mac menus"
+grep 'right-click menus are' "$T/logs/shim.log" | tail -n 1 | sed 's/^/    /'
+# The Mac half chooses the item named in this file by itself after three seconds.
+printf 'Copy\n' >"$T/popup-reply.txt"
+ui 'click menu item "Popup Menu (returns)" of menu "Edit" of menu bar item "Edit" of menu bar 1' >/dev/null
+sleep 2
+screencapture -x "$SHOTS/7-right-click-menu.png" || true
+wait_for '^POPUP result=602' "$T/app.log" 20
+echo "    $(grep '^POPUP ' "$T/app.log" | tail -n 1 | tr -d '\r') (the program got the chosen item as the function's answer)"
+# The other way a program can ask: the chosen item arrives as a command, here from a menu inside the menu.
+printf 'Deep Item\n' >"$T/popup-reply.txt"
+ui 'click menu item "Popup Menu (posts)" of menu "Edit" of menu bar item "Edit" of menu bar 1' >/dev/null
+wait_for 'COMMAND id=603 source=0' "$T/app.log" 20
+echo "    an item inside a submenu arrived as the program's own command"
+grep 'right-click menu' "$T/run.log" | tail -n 4 | cut -c1-160 | sed 's/^/    /' || true
+: >"$T/popup-reply.txt"
+sleep 1
 
 echo "==> Open shows the Mac file window and hands the program what was chosen"
 grep 'Open and Insert use' "$T/logs/shim.log" | tail -n 1 | sed 's/^/    /'

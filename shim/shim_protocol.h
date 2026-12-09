@@ -25,6 +25,8 @@ enum shim_call {
     SHIM_CALL_OPEN_BEGIN,
     SHIM_CALL_OPEN_POLL,
     SHIM_CALL_OPEN_CANCEL,
+    SHIM_CALL_POPUP_BEGIN,
+    SHIM_CALL_POPUP_POLL,
     SHIM_CALL_COUNT
 };
 
@@ -127,6 +129,32 @@ struct shim_open_poll {
 
 struct shim_open_cancel {
     uint32_t token;
+    uint32_t reserved;
+};
+
+/*
+ * A right-click menu, shown as a Mac menu. The menu travels as the same text
+ * lines as the menu bar. SHIM_CALL_POPUP_BEGIN shows it and returns at once;
+ * SHIM_CALL_POPUP_POLL says when it has gone and which item was chosen.
+ */
+struct shim_popup_begin {
+    uint32_t text;   /* in:  address of the menu text */
+    uint32_t length; /* in:  its size in bytes */
+    int32_t x;       /* in:  where on the screen, counted the Windows way: */
+    int32_t y;       /*      from the top left corner of the main screen */
+    uint32_t flags;  /* in:  SHIM_POPUP_* */
+    uint32_t token;  /* out: names this menu in SHIM_CALL_POPUP_POLL */
+};
+
+#define SHIM_POPUP_RIGHT 0x1   /* x is the menu's right edge, not its left */
+#define SHIM_POPUP_CENTER 0x2  /* x is the menu's middle */
+#define SHIM_POPUP_BOTTOM 0x4  /* y is the menu's bottom edge, not its top */
+#define SHIM_POPUP_VCENTER 0x8 /* y is the menu's middle */
+
+struct shim_popup_poll {
+    uint32_t token;   /* in */
+    uint32_t done;    /* out: 1 once the menu has gone */
+    uint32_t command; /* out: the command of the chosen item, 0 if none */
     uint32_t reserved;
 };
 

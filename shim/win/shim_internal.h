@@ -9,8 +9,49 @@ void shim_log(const char *format, ...);
 LONG shim_unix_call(unsigned int code, void *args); /* 0 when the Mac half did what was asked */
 BOOL shim_has_mac_half(void);
 BOOL shim_env_is_set(const char *name);
+BOOL shim_serve_messages(void); /* lets the program's windows work once; FALSE when the program is quitting */
+
+/* menutext.c: a menu written out as text lines, the form the Mac half reads (see shim_protocol.h) */
+struct shim_text {
+    char *data;
+    size_t length, capacity;
+};
+
+struct shim_menu_stats {
+    unsigned items;
+    unsigned without_text;    /* items the program draws itself or shows as a picture */
+    unsigned system_commands; /* items that belong to a window's system menu */
+};
+
+BOOL shim_text_room(struct shim_text *text, size_t extra);
+void shim_text_add(struct shim_text *text, const char *bytes, size_t count);
+void shim_text_add_wide(struct shim_text *text, const WCHAR *wide, int count);
+void shim_text_free(struct shim_text *text);
+void shim_menu_to_text(HMENU menu, struct shim_text *out, BOOL all_disabled, struct shim_menu_stats *stats);
+UINT shim_command_titled(HMENU menu, const WCHAR *title); /* 0 if no plain item has that title */
+
+/*
+ * redirect.c: leading one of Wine's own functions to one of ours, by a jump
+ * written over its first five bytes. Wine's function is reached again by
+ * putting those bytes back for the length of the call.
+ */
+struct shim_redirect {
+    BYTE *target;     /* start of the function in Wine's library */
+    BYTE original[5]; /* what was there */
+    BYTE jump[5];     /* the jump to our function */
+    BOOL active;
+};
+
+BOOL shim_redirect_available(void); /* only on 32-bit x86, which is what Audition is */
+BOOL shim_redirect_install(struct shim_redirect *redirect, void *target, void *replacement);
+void shim_original_begin(struct shim_redirect *redirect); /* then call redirect->target, then ... */
+void shim_original_end(struct shim_redirect *redirect);
+BOOL shim_inside_original(void); /* this thread is between a begin and its end */
 
 /* openfile.c */
 void open_file_install(void);
+
+/* popup.c */
+void popup_install(void);
 
 #endif

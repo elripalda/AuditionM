@@ -23,13 +23,6 @@
 #include "../shim_protocol.h"
 #include "shim_internal.h"
 
-/* The five-byte jump below exists on 32-bit x86 only, which is what Audition is. */
-#if defined(__i386__) || defined(_M_IX86)
-#define CAN_REDIRECT 1
-#else
-#define CAN_REDIRECT 0
-#endif
-
 #define MAX_CHOSEN 512
 
 typedef BOOL(WINAPI *open_a_t)(OPENFILENAMEA *);
@@ -37,60 +30,17 @@ typedef BOOL(WINAPI *open_w_t)(OPENFILENAMEW *);
 typedef WCHAR *(CDECL *to_dos_t)(const char *unix_path);
 typedef char *(CDECL *to_unix_t)(const WCHAR *dos_path);
 
-struct redirect {
-    BYTE *target;     /* start of the function in Wine's library */
-    BYTE original[5]; /* what was there */
-    BYTE jump[5];     /* the jump to our function */
-    BOOL active;
-};
-
-static struct redirect redirect_a, redirect_w;
-static CRITICAL_SECTION original_lock;
-static DWORD inside_original = TLS_OUT_OF_INDEXES;
+static struct shim_redirect redirect_a, redirect_w;
 static to_dos_t to_dos_path;
 static to_unix_t to_unix_path;
 
-/* ------------------------------------------------------------------------ */
-/* The jump                                                                   */
-/* ------------------------------------------------------------------------ */
-
-static void write_code(BYTE *target, const BYTE *bytes) {
-    DWORD previous;
-    if (VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &previous)) {
-        memcpy(target, bytes, 5);
-        VirtualProtect(target, 5, previous, &previous);
-        FlushInstructionCache(GetCurrentProcess(), target, 5);
-    }
-}
-
-static BOOL redirect_install(struct redirect *r, void *target, void *replacement) {
-    if (target == NULL) {
-        return FALSE;
-    }
-    r->target = (BYTE *)target;
-    memcpy(r->original, r->target, 5);
-    r->jump[0] = 0xE9; /* jmp rel32 */
-    *(LONG *)(void *)(r->jump + 1) = (LONG)((INT_PTR)replacement - ((INT_PTR)target + 5));
-    write_code(r->target, r->jump);
-    r->active = memcmp(r->target, r->jump, 5) == 0;
-    return r->active;
-}
-
-/*
- * Runs Wine's own function: its first bytes are put back for the length of
- * the call. Only the program's main thread shows file windows, so nothing
- * else is calling it meanwhile.
- */
-static BOOL call_original(struct redirect *r, void *ofn) {
+/* Runs Wine's own function, the Windows file window. */
+static BOOL call_original(struct shim_redirect *redirect, void *ofn) {
     BOOL result;
 
-    EnterCriticalSection(&original_lock);
-    TlsSetValue(inside_original, (void *)1);
-    write_code(r->target, r->original);
-    result = ((open_a_t)(void *)r->target)((OPENFILENAMEA *)ofn);
-    write_code(r->target, r->jump);
-    TlsSetValue(inside_original, NULL);
-    LeaveCriticalSection(&original_lock);
+    shim_original_begin(redirect);
+    result = ((open_a_t)(void *)redirect->target)((OPENFILENAMEA *)ofn);
+    shim_original_end(redirect);
     return result;
 }
 
@@ -523,13 +473,13 @@ static BOOL give_answer(OPENFILENAMEW *ofn, BOOL unicode, char *answer, DWORD fi
 static BOOL choose_file(void *ofn_any, BOOL unicode) {
     /* The two forms of the structure differ only in the kind of text their strings hold. */
     OPENFILENAMEW *ofn = (OPENFILENAMEW *)ofn_any;
-    struct redirect *original = unicode ? &redirect_w : &redirect_a;
+    struct shim_redirect *original = unicode ? &redirect_w : &redirect_a;
     struct text request = {NULL, 0, 0}, answer = {NULL, 0, 0};
     DWORD filter_index = 0;
     BOOL result = FALSE;
     int state;
 
-    if (TlsGetValue(inside_original) != NULL || ofn == NULL || ofn->lStructSize < 76 || ofn->lpstrFile == NULL ||
+    if (shim_inside_original() || ofn == NULL || ofn->lStructSize < 76 || ofn->lpstrFile == NULL ||
         ofn->nMaxFile < 4 || !shim_has_mac_half() || (GetAsyncKeyState(VK_MENU) & 0x8000)) {
         return call_original(original, ofn_any);
     }
@@ -562,7 +512,7 @@ void open_file_install(void) {
     HMODULE kernel = GetModuleHandleA("kernel32.dll");
     HMODULE dialogs;
 
-    if (!CAN_REDIRECT || shim_env_is_set("AUDITIONM_CLASSIC_OPEN")) {
+    if (!shim_redirect_available() || shim_env_is_set("AUDITIONM_CLASSIC_OPEN")) {
         return;
     }
     /* Wine's own helpers for turning a Mac path into a Windows one and back. */
@@ -573,13 +523,8 @@ void open_file_install(void) {
         shim_log("Open keeps the Windows file window (path helpers or comdlg32 missing)");
         return;
     }
-    InitializeCriticalSection(&original_lock);
-    inside_original = TlsAlloc();
-    if (inside_original == TLS_OUT_OF_INDEXES) {
-        return;
-    }
-    redirect_install(&redirect_a, (void *)GetProcAddress(dialogs, "GetOpenFileNameA"), (void *)open_file_a);
-    redirect_install(&redirect_w, (void *)GetProcAddress(dialogs, "GetOpenFileNameW"), (void *)open_file_w);
+    shim_redirect_install(&redirect_a, (void *)GetProcAddress(dialogs, "GetOpenFileNameA"), (void *)open_file_a);
+    shim_redirect_install(&redirect_w, (void *)GetProcAddress(dialogs, "GetOpenFileNameW"), (void *)open_file_w);
     shim_log("Open and Insert use the Mac file window (%s)",
              redirect_a.active && redirect_w.active ? "both forms" : redirect_a.active || redirect_w.active ? "one form" : "not installed");
 }

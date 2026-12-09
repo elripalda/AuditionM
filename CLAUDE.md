@@ -106,8 +106,23 @@ What it does:
   of Wine's `GetOpenFileNameA/W` leads to the library; Wine's own function is
   used when Option is held. Save windows are untouched.
 
+- **Right-click menus** are Mac menus: the same kind of jump at the start of
+  Wine's `TrackPopupMenu` and `TrackPopupMenuEx`. The menu is announced to
+  the program (`WM_INITMENUPOPUP` for it and everything inside), read as
+  text, shown with `popUpMenuPositioningItem`, and the chosen command is
+  returned or posted as Windows would. Menus the program draws itself, menus
+  of pictures, system menus and position-notifying menus keep Wine's own.
+- While one of these Mac windows or menus is up, the Windows side keeps
+  serving the program's messages (`shim_serve_messages`), as the loop of a
+  Windows dialog or menu would.
+
+Source files of the Windows half: `shim.c` (thread, main window, menu bar,
+colours), `menutext.c` (menu to text), `redirect.c` (the jumps),
+`openfile.c`, `popup.c`.
+
 Switches, as empty files in the data folder: `.no-shim`, `.keep-window-menu`,
-`.no-title-tint`, `.classic-open-window`, `.flat-plugin-list`, `.program-icon`.
+`.no-title-tint`, `.classic-open-window`, `.classic-popup-menus`,
+`.flat-plugin-list`, `.program-icon`.
 The shim writes `shim.log`, and what it read from the menu bar to `menu.log`,
 in the log folder.
 

@@ -29,11 +29,12 @@ run if Windows program files are committed.
 | Title bars in the colour of their window, the app's own icon in the Dock | New, same state. |
 | The Mac's own file window for Open and Insert | New, same state. Hold Option while choosing the command to get the Windows one. |
 | Mac plugins sorted by maker in the Effects menu | New, same state. |
+| Right-click menus as Mac menus | New, same state. Menus that Audition draws itself stay as they are. |
 
 Known limits:
 
-- What Audition paints itself (waveform, toolbar, track controls, dialogs,
-  right-click menus) looks as it did in 2004.
+- What Audition paints itself (waveform, toolbar, track controls, dialogs)
+  looks as it did in 2004.
 - Save windows are Audition's own, because they carry its format options.
 - Only tested on Apple silicon. The app needs Rosetta, which Apple supports
   through macOS 27.
@@ -128,6 +129,7 @@ helper that hosts the real plugin.
   | `.keep-window-menu` | Audition's menu strip stays in its window as well |
   | `.no-title-tint` | Title bars keep the standard Mac look |
   | `.classic-open-window` | Open and Insert use the Windows file window |
+  | `.classic-popup-menus` | Right-click menus are drawn the Windows way |
   | `.flat-plugin-list` | Mac plugins in one long list instead of by maker |
   | `.all-plugin-variants` | Mono and mono-to-stereo copies of plugins are listed too |
   | `.program-icon` | The Dock shows the icon stored in Audition itself |
