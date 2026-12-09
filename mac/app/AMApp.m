@@ -76,6 +76,7 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
     BOOL _setupAsked;
     BOOL _launched;
     BOOL _afterExit;
+    BOOL _quitting;
     BOOL _testMode;
     BOOL _testPackageUsed;
 }
@@ -163,6 +164,7 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
     }
     if (!_launched || _afterExit) {
         /* Still setting up, or asking about a report: stop that, then leave. */
+        _quitting = YES;
         kill(_child, SIGTERM);
         return NSTerminateCancel;
     }
@@ -260,6 +262,11 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
     _child = 0;
     if (_afterExit) {
         [self leaveWithStatus:_result];
+        return;
+    }
+    if (_quitting) {
+        /* The user quit this app during setup; that is not Audition failing. */
+        [self leaveWithStatus:0];
         return;
     }
     _result = status;
