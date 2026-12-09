@@ -1,0 +1,15 @@
+# Never commit Adobe software, licence data, or the personal transfer package.
+Audition15-Transfer*
+*.exe
+*.dll
+*.xfm
+*.flt
+*.cv2
+*.ax
+*.reg
+*.sif
+
+# Build output
+build/
+dist/
+.DS_Store

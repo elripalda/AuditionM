@@ -1,0 +1,66 @@
+name: Build Mac app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub machine type. Try another Apple silicon label (macos-15) if macos-latest has no capacity. Intel runners do not work: Wine setup hangs there."
+        default: macos-latest
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Refuse to build if Windows program files were committed
+        run: |
+          if git ls-files | grep -Ei '\.(exe|dll|xfm|flt|cv2|ax|reg|sif)$|Audition15-Transfer'; then
+            echo "::error::Program files or a transfer package are in the repository. Remove them; they must never be uploaded."
+            exit 1
+          fi
+
+      - name: Set version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=0.1.0" >> "$GITHUB_ENV"
+          fi
+          echo "BUILD=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+
+      - name: Build the app
+        run: bash mac/build.sh
+
+      - name: Smoke test
+        run: bash mac/ci-smoke-test.sh "dist/Audition '04.app"
+
+      # The plugin bridge is not part of the app yet, so it never blocks a release.
+      - name: Plugin bridge test (experimental)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: bash bridge/ci-bridge-test.sh "dist/Audition '04.app"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Audition-04-mac
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip \
+            --title "Audition '04 $GITHUB_REF_NAME" \
+            --notes "App shell with Wine inside. Contains no Adobe software: on first launch it imports your own Audition15-Transfer.zip. See the README for install steps."

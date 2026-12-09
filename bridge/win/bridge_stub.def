@@ -1,0 +1,5 @@
+; Audition 1.5's VST host only looks for an entry point named "main".
+; Newer hosts look for "VSTPluginMain". Export both names for one function.
+EXPORTS
+    VSTPluginMain
+    main = VSTPluginMain

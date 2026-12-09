@@ -1,0 +1,134 @@
+#!/bin/bash
+# Builds "Audition '04.app": this project's launcher plus a pinned Wine build.
+# The result contains no Adobe software. Run on macOS: bash mac/build.sh
+set -euo pipefail
+
+VERSION="${VERSION:-0.1.0}"
+BUILD="${BUILD:-1}"
+
+# Wine for macOS, prebuilt by the Gcenx/macOS_Wine_builds project (LGPL).
+# This is the Intel build: it runs through Rosetta on Apple silicon and
+# handles 32-bit Windows programs. Change these two lines to swap the engine.
+WINE_URL="https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-macos-x64.tar.xz"
+WINE_SHA256="b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388"
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+SRC="$ROOT/mac"
+WORK="$ROOT/build"
+OUT="$ROOT/dist"
+APP="$OUT/Audition '04.app"
+RES="$APP/Contents/Resources"
+ZIP="$OUT/Audition-04-mac-$VERSION.zip"
+
+rm -rf "$WORK" "$OUT"
+mkdir -p "$WORK" "$OUT" "$APP/Contents/MacOS" "$RES"
+
+echo "==> Downloading Wine"
+curl -fL --retry 3 --silent --show-error -o "$WORK/wine.tar.xz" "$WINE_URL"
+echo "$WINE_SHA256  $WORK/wine.tar.xz" | shasum -a 256 -c -
+
+echo "==> Unpacking Wine"
+mkdir "$WORK/wine-src"
+tar -xf "$WORK/wine.tar.xz" -C "$WORK/wine-src"
+WINE_BIN="$(find "$WORK/wine-src" -type f -name wine -path '*/bin/*' -print -quit)"
+if [ -z "$WINE_BIN" ]; then
+    echo "error: no bin/wine in the Wine archive. Layout:"
+    find "$WORK/wine-src" -maxdepth 5 | head -n 80 || true
+    exit 1
+fi
+WINE_ROOT="$(dirname "$(dirname "$WINE_BIN")")"
+echo "    wine root: ${WINE_ROOT#"$WORK"/}"
+echo "    contents : $(ls "$WINE_ROOT" | tr '\n' ' ')"
+echo "    bin      : $(ls "$WINE_ROOT/bin" | tr '\n' ' ')"
+echo "    type     : $(file -b "$WINE_BIN")"
+
+# For reference when tuning the launcher: how the upstream bundle starts Wine.
+while IFS= read -r upstream; do
+    if file -b "$upstream" | grep -qi 'text'; then
+        echo "--- upstream launcher script: ${upstream#"$WORK"/wine-src/}"
+        head -c 4000 "$upstream" || true
+        echo
+        echo "---"
+    fi
+done < <(find "$WORK/wine-src" -type f -path '*/Contents/MacOS/*' -maxdepth 5)
+
+ditto "$WINE_ROOT" "$RES/wine"
+rm -rf "$RES/wine/include" "$RES/wine/share/man"
+printf '%s\n%s\n' "$WINE_URL" "sha256:$WINE_SHA256" >"$RES/wine-source.txt"
+
+echo "==> Placing the main Wine loader beside the app's executable"
+# The Wine loader carries no microphone permission text of its own, so the
+# app is arranged for macOS to treat the running Audition as this app:
+#  - the native stub stays alive as Wine's parent, so permission requests are
+#    made for "Audition 1.5" and use the text in this app's Info.plist;
+#  - a copy of the loader sits in Contents/MacOS, so the Audition process
+#    counts as this app for its Dock name and icon. That copy finds the rest
+#    of Wine through the Contents/lib link.
+cp "$RES/wine/bin/wine" "$APP/Contents/MacOS/wine"
+ln -s Resources/wine/lib "$APP/Contents/lib"
+{
+    otool -P "$RES/wine/bin/wine" || true
+} >"$WORK/loader-info.txt" 2>/dev/null
+echo "    embedded settings in the loader: $(grep -c '<key>' "$WORK/loader-info.txt" || true) keys"
+grep '<key>' "$WORK/loader-info.txt" | sed 's/^[[:space:]]*/      /' || true
+
+echo "==> Assembling the app"
+sed "s/@VERSION@/$VERSION/g" "$SRC/launcher.sh" >"$RES/launcher.sh"
+chmod 755 "$RES/launcher.sh"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" "$SRC/Info.plist" >"$APP/Contents/Info.plist"
+plutil -lint "$APP/Contents/Info.plist"
+printf 'APPL????' >"$APP/Contents/PkgInfo"
+cc -O2 -Wall -Wextra -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
+    -framework Foundation -framework AVFoundation -framework CoreAudio \
+    -o "$APP/Contents/MacOS/Audition15" "$SRC/stub.m"
+bash -n "$RES/launcher.sh"
+
+echo "==> Plugin bridge"
+# The stand-in is a 32-bit Windows DLL of our own, so it needs a Windows compiler.
+if ! command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
+    if command -v brew >/dev/null 2>&1; then
+        brew install mingw-w64
+    else
+        echo "error: i686-w64-mingw32-gcc is needed to build the plugin bridge (brew install mingw-w64)"
+        exit 1
+    fi
+fi
+mkdir -p "$RES/bridge"
+clang -O2 -Wall -Wextra -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
+    -framework Foundation -framework Cocoa -framework AudioToolbox -framework AudioUnit -framework CoreAudio -framework CoreAudioKit \
+    -o "$RES/bridge/aubridge-host" "$ROOT/bridge/mac/aubridge_host.m"
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -shared -static-libgcc \
+    -o "$RES/bridge/aubridge.dll" "$ROOT/bridge/win/bridge_stub.c" "$ROOT/bridge/win/bridge_stub.def" -lws2_32 -lgdi32
+echo "    helper   : $(file -b "$RES/bridge/aubridge-host" | head -n 1)"
+echo "    stand-in : $(file -b "$RES/bridge/aubridge.dll")"
+
+echo "==> Icon"
+if python3 "$SRC/make_icon.py" "$WORK/icon-1024.png"; then
+    ICONSET="$WORK/AppIcon.iconset"
+    mkdir -p "$ICONSET"
+    for size in 16 32 128 256 512; do
+        double=$((size * 2))
+        sips -z "$size" "$size" "$WORK/icon-1024.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+        sips -z "$double" "$double" "$WORK/icon-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
+else
+    echo "warning: icon was not generated; the app will use the generic icon"
+fi
+
+echo "==> Signing (ad hoc, for this Mac's own use; not notarized)"
+xattr -cr "$APP"
+codesign --force --sign - "$APP/Contents/MacOS/wine"
+if codesign --force --sign - "$APP" 2>"$WORK/codesign.log"; then
+    codesign --verify --verbose=2 "$APP" 2>&1 | sed 's/^/    /' || true
+else
+    echo "warning: the bundle could not be sealed; it still runs once quarantine is cleared"
+    sed 's/^/    /' "$WORK/codesign.log" || true
+fi
+
+echo "==> Packaging"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+echo "    app size : $(du -sh "$APP" | cut -f1)"
+echo "    zip size : $(du -sh "$ZIP" | cut -f1)"
+echo "    sha256   : $(shasum -a 256 "$ZIP" | cut -d' ' -f1)"
+echo "Done: $ZIP"

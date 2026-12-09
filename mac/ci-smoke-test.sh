@@ -1,0 +1,133 @@
+#!/bin/bash
+# Checks a freshly built "Audition '04.app" as far as is possible without any
+# Adobe software: Wine starts, a 32-bit Windows program runs, and the first-run
+# import works end to end on a stand-in transfer package.
+#
+# It cannot check that Audition itself runs, or anything about audio hardware.
+set -euo pipefail
+
+APP="${1:?usage: ci-smoke-test.sh path/to/the built .app}"
+LAUNCH="$APP/Contents/MacOS/Audition15"
+T="$(mktemp -d)"
+
+export AUDITION15_NONINTERACTIVE=1
+export AUDITION15_DATA_DIR="$T/data"
+export AUDITION15_LOG_DIR="$T/logs"
+export WINEDEBUG=-all
+PREFIX="$T/data/prefix"
+
+show_logs() {
+    echo "==> FAILED. Logs:"
+    for f in "$T"/logs/*.log; do
+        [ -f "$f" ] || continue
+        echo "--- $f"
+        tail -n 80 "$f" || true
+    done
+}
+trap show_logs ERR
+
+echo "==> Rosetta"
+if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+    softwareupdate --install-rosetta --agree-to-license
+fi
+
+echo "==> Launcher and Wine versions"
+"$LAUNCH" --version
+"$LAUNCH" --wine --version
+
+echo "==> Stand-in transfer package (placeholder files only)"
+P="$T/pkg"
+mkdir -p "$P/app/en_us" "$P/runtime" "$P/appdata" "$P/registry"
+printf 'MZ placeholder, not a real program' >"$P/app/Audition.exe"
+echo "placeholder" >"$P/app/en_us/readme.txt"
+printf '[Placeholder]\r\n' >"$P/appdata/AUDITION.INI"
+cat >"$P/manifest.json" <<'EOF'
+{ "format": 1, "product": "Adobe Audition", "productVersion": "1.5", "fileVersion": "1.5.0.0" }
+EOF
+printf 'C:\\Users\\TestUser\\AppData\\Local\\Temp\nE:\\Temp\n' >"$P/dirs.txt"
+printf 'C:\\Users\\TestUser\\Application Data\\Adobe\\Audition\\1.5\n' >"$P/appdata-path.txt"
+python3 - "$P/registry/hklm.reg" <<'EOF'
+import sys
+text = (
+    "Windows Registry Editor Version 5.00\r\n\r\n"
+    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Adobe\\Audition\\1.5]\r\n"
+    "\"LoadSessionOnce\"=\"\"\r\n\r\n"
+    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{00000000-1111-2222-3333-444444444444}]\r\n"
+    "\"Serial\"=\"placeholder\"\r\n\r\n"
+)
+with open(sys.argv[1], "wb") as handle:
+    handle.write(b"\xff\xfe" + text.encode("utf-16-le"))
+EOF
+(cd "$P" && zip -qr "$T/Audition15-Transfer.zip" .)
+
+echo "==> First run: create the Windows environment and import"
+"$LAUNCH" --import "$T/Audition15-Transfer.zip" --no-launch
+
+echo "==> A package that is not version 1.5 must be refused"
+mkdir -p "$T/wrong/app"
+printf 'MZ other version' >"$T/wrong/app/Audition.exe"
+echo '{ "format": 1, "productVersion": "3.0" }' >"$T/wrong/manifest.json"
+if "$LAUNCH" --import "$T/wrong" --no-launch 2>"$T/wrong.err"; then
+    echo "error: a non-1.5 package was accepted"
+    exit 1
+fi
+grep -q 'not Audition 1.5' "$T/wrong.err"
+grep -q 'MZ placeholder' "$PREFIX/drive_c/Program Files (x86)/Adobe/Audition 1.5/Audition.exe"
+
+echo "==> Imported files and folders"
+test -f "$PREFIX/drive_c/Program Files (x86)/Adobe/Audition 1.5/Audition.exe"
+test -f "$PREFIX/drive_c/Program Files (x86)/Adobe/Audition 1.5/en_us/readme.txt"
+test -d "$PREFIX/drive_c/users/TestUser/AppData/Local/Temp"
+test -d "$T/data/drives/e/Temp"
+test -L "$PREFIX/dosdevices/e:"
+test -L "$PREFIX/drive_c/users/TestUser/Application Data/Adobe/Audition/1.5"
+test -f "$PREFIX/drive_c/users/TestUser/Application Data/Adobe/Audition/1.5/AUDITION.INI"
+
+echo "==> Imported registry settings"
+"$LAUNCH" --wine reg query 'HKLM\Software\WOW6432Node\Adobe\Audition\1.5' /v LoadSessionOnce
+"$LAUNCH" --wine reg query 'HKCU\Software\Wine\Mac Driver' /v LeftCommandIsCtrl
+
+echo "==> Font switch"
+"$LAUNCH" --font modern
+FONTS="$("$LAUNCH" --wine reg query 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes' /v 'MS Sans Serif' | tr -d '\r')"
+grep 'MS Sans Serif' <<<"$FONTS" | sed 's/^ */    /'
+grep -q 'Helvetica Neue' <<<"$FONTS"
+"$LAUNCH" --wine reg query 'HKCU\Control Panel\Desktop' /v FontSmoothing
+"$LAUNCH" --font classic
+if "$LAUNCH" --wine reg query 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes' /v 'MS Sans Serif' >/dev/null 2>&1; then
+    echo "error: switching back to the classic font left the substitute behind"
+    exit 1
+fi
+echo "    classic restored"
+
+echo "==> A 32-bit program finds the install record at the path Audition reads"
+"$LAUNCH" --wine 'C:\windows\syswow64\reg.exe' query 'HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{00000000-1111-2222-3333-444444444444}' /v Serial
+
+echo "==> A 32-bit Windows program runs"
+OUTPUT="$("$LAUNCH" --wine 'C:\windows\syswow64\cmd.exe' /c echo WOW64_OK | tr -d '\r')"
+echo "    $OUTPUT"
+[ "$OUTPUT" = "WOW64_OK" ]
+
+echo "==> The loader copy beside the app's executable works as well"
+test -x "$APP/Contents/MacOS/wine"
+OUTPUT="$("$LAUNCH" --wine-main 'C:\windows\syswow64\cmd.exe' /c echo MAIN_LOADER_OK | tr -d '\r')"
+echo "    $OUTPUT"
+[ "$OUTPUT" = "MAIN_LOADER_OK" ]
+
+echo "==> Problem report"
+REPORT_ZIP="$(AUDITION15_REPORT_DIR="$T/reports" "$LAUNCH" --report)"
+echo "    $REPORT_ZIP"
+test -f "$REPORT_ZIP"
+LISTING="$(unzip -l "$REPORT_ZIP")"
+grep -q 'launcher.log' <<<"$LISTING"
+grep -q 'summary.txt' <<<"$LISTING"
+echo "--- summary.txt ---"
+cat "${REPORT_ZIP%.zip}.txt"
+echo "-------------------"
+"$LAUNCH" --after-exit 0
+
+echo "==> Second run does not ask to import again"
+"$LAUNCH" --no-launch
+
+WINEPREFIX="$PREFIX" "$APP/Contents/Resources/wine/bin/wineserver" -k >/dev/null 2>&1 || true
+echo "Smoke test passed."

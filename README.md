@@ -1,0 +1,154 @@
+# Audition '04
+
+Run your own copy of Adobe Audition 1.5 (2004) on an Apple silicon Mac as a
+standalone app, and use the Audio Unit plugins installed on that Mac inside it.
+
+Audition 1.5 is a 32-bit Windows program. This project wraps it in a Mac app
+with the Wine compatibility layer inside, so it opens with a double-click and
+needs no other software.
+
+**This project is not affiliated with or endorsed by Adobe, and it contains no
+Adobe software.** You need your own licensed copy of Audition 1.5, installed
+on a Windows PC. The app imports that copy on your Mac; nothing of Adobe's is
+ever stored in this repository or in its releases, and the build refuses to
+run if Windows program files are committed.
+
+## What works
+
+| Area | State |
+|---|---|
+| Opening Audition 1.5, with the registration carried over from the PC | Works |
+| Playback and recording, in Edit View and Multitrack View | Works (the Mac needs an audio input connected to record) |
+| Audition's own effects | Expected to work; not exhaustively tested |
+| Mac Audio Unit effects inside Audition | Works through the plugin bridge, including third-party plugins. Experimental. |
+| A plugin's own window | Opens as a separate Mac window. Passes the automated test with Apple's plugins; third-party plugins not yet confirmed. |
+| Modern dialog and menu font | On by default, switchable. New; some labels may need tuning. |
+
+Known limits:
+
+- Audition 1.5 stops listing plugins after roughly 900 entries, so on a Mac
+  with many plugins you choose which makers to show.
+- The Mac menu bar shows "Wine" as the app name, and Audition's menus are
+  inside its window, not in the Mac menu bar.
+- What Audition paints itself (waveform, toolbar, track controls) looks as it
+  did in 2004.
+- Only tested on Apple silicon. The app needs Rosetta, which Apple supports
+  through macOS 27.
+
+## How to use it
+
+### 1. On the Windows PC: make the transfer package
+
+With Audition 1.5 installed and registered, run this from the repository:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\package-install.ps1
+```
+
+It writes `Audition15-Transfer.zip` to the Desktop. It only reads version 1.5
+(the program folder, its settings, its Visual C++ 2003 runtime files and its
+Windows install record, which is where 1.5 keeps the name and serial it was
+installed with) and changes nothing.
+
+Copy the zip to the Mac yourself. **Keep it private: it holds your licensed
+copy and your serial number.**
+
+### 2. Get the app
+
+Download `Audition-04-mac-<version>.zip` from the Releases page, unzip it, and
+drag **Audition '04** into Applications.
+
+### 3. Allow it to open (once per download)
+
+The app is not signed with an Apple developer account, so macOS blocks it at
+first. In Terminal:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Audition '04.app"
+```
+
+### 4. First launch
+
+Open the app. It sets itself up (a minute or two), asks for the microphone,
+then asks for `Audition15-Transfer.zip`. After the import, Audition starts.
+Later launches go straight to Audition.
+
+If Audition says "The product not installed properly", the transfer package
+was made without the Windows install record. Make it again with the current
+tool and import it again:
+
+```bash
+"/Applications/Audition '04.app/Contents/MacOS/Audition15" --import ~/Downloads/Audition15-Transfer.zip
+```
+
+## Mac plugins in Audition
+
+Audition 1.5 can only load 32-bit Windows VST plugins. To let it use the Audio
+Units on the Mac, the app makes a small stand-in VST for each one and runs a
+helper that hosts the real plugin.
+
+- At first start the app looks at the effect plugins on the Mac. With more
+  than 150 it first asks which makers you want. Each plugin is examined once
+  and remembered.
+- In Audition, use **Effects > Refresh Effects List**. The plugins appear under
+  **Effects > VST**.
+- Opening one shows the plugin's own window on the Mac screen, floating above
+  Audition. Audition's dialog keeps Preview, OK and Presets, with a button to
+  bring the plugin's window back if you close it.
+- If the helper is not running, a stand-in passes audio through unchanged.
+
+## Good to know
+
+- **Keyboard:** Command works as Ctrl (Cmd+S saves, Cmd+Z undoes) and Option
+  works as Alt.
+- **Recording:** connect and select your audio interface before opening the
+  app. Audition 1.5 shuts itself down if asked to record with no input device;
+  the app warns you when the Mac has none.
+- **Maintenance menu:** hold Option while opening the app to save a problem
+  report, switch fonts, choose plugin makers, rebuild the plugin list, import a
+  package again, or start over (the old setup is kept as a backup).
+- **Problem reports:** if Audition closes unexpectedly, the app offers to save
+  a report to the Desktop: a zip of the logs plus a short summary.
+- **Where things live:** your Audition files and settings are in
+  `~/Library/Application Support/Audition 1.5`; logs are in
+  `~/Library/Logs/Audition 1.5`. Nothing is written inside the app itself, so
+  replacing the app keeps your setup.
+
+## Building it yourself
+
+On a Mac with the Xcode command line tools and Homebrew (for `mingw-w64`):
+
+```bash
+bash mac/build.sh
+bash mac/ci-smoke-test.sh "dist/Audition '04.app"
+bash bridge/ci-bridge-test.sh "dist/Audition '04.app"
+```
+
+GitHub Actions does the same on every push to `main` and publishes a release
+for every tag that starts with `v`.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `tools/package-install.ps1` | Windows: makes the transfer package from an installed Audition 1.5 |
+| `mac/stub.m` | The app's native entry point: asks for the microphone, runs the launcher, stays alive as its parent |
+| `mac/launcher.sh` | First-run setup, import, fonts, plugin list, starting Audition |
+| `mac/build.sh` | Downloads the pinned Wine build and assembles the app |
+| `mac/ci-smoke-test.sh` | Automated check of the app with placeholder files |
+| `bridge/win/` | The stand-in VST (32-bit Windows DLL) and a small test host |
+| `bridge/mac/aubridge_host.m` | The helper that hosts Audio Units and shows their windows |
+| `bridge/protocol.h` | How the two halves of the bridge talk (TCP on this Mac only) |
+
+## Licences and credits
+
+- **Wine** is licensed under the GNU LGPL 2.1 or later. The app bundles an
+  unmodified prebuilt Wine from
+  [Gcenx/macOS_Wine_builds](https://github.com/Gcenx/macOS_Wine_builds); the
+  exact download address and checksum are in `mac/build.sh` and recorded inside
+  the app in `Contents/Resources/wine-source.txt`. Wine's source code is at
+  [winehq.org](https://www.winehq.org).
+- **This project's own code** has no licence chosen yet.
+- Adobe and Adobe Audition are trademarks of Adobe Inc. VST is a trademark of
+  Steinberg Media Technologies GmbH. Audio Units is a technology of Apple Inc.
+  The names are used only to describe what this project works with.
