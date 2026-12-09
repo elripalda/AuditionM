@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../protocol.h"
 #include "vst2_abi.h"
 
 #define BLOCK 512
@@ -67,6 +68,39 @@ static double tone_gain(AEffect *fx, double hz, double rate, int adding) {
     }
     fx->dispatcher(fx, FX_MAINS_CHANGED, 0, 0, NULL, 0);
     return inSum > 0 ? sqrt(outSum / inSum) : 0;
+}
+
+/* A pretend host dialog that just counts which of its buttons get pressed. */
+static int g_okClicks, g_cancelClicks, g_previewClicks;
+
+static LRESULT CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_COMMAND) {
+        switch (LOWORD(wparam)) {
+        case 1:
+            g_okClicks++;
+            return 0;
+        case 2:
+            g_cancelClicks++;
+            return 0;
+        case 100:
+            g_previewClicks++;
+            return 0;
+        }
+    }
+    return DefWindowProcA(window, message, wparam, lparam);
+}
+
+/* Lets timers and posted messages run for a while, as a host's dialog would. */
+static void pump(DWORD ms) {
+    DWORD end = GetTickCount() + ms;
+    MSG msg;
+    while ((int)(end - GetTickCount()) > 0) {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        Sleep(10);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -156,14 +190,65 @@ int main(int argc, char **argv) {
         void *rect = NULL;
         intptr_t opened;
         double after;
-        HWND frame = CreateWindowExA(0, "STATIC", "bridge test", WS_OVERLAPPEDWINDOW, 0, 0, 520, 220, NULL, NULL,
-                                     GetModuleHandleA(NULL), NULL);
+        int hidden, back;
+        WNDCLASSA wc;
+        HWND owner, frame;
+
+        /* A stand-in for the host's effect dialog: a window owned by another,
+           with the OK, Cancel and Preview buttons a real one has. */
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = dialog_proc;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = "BridgeTestDialog";
+        RegisterClassA(&wc);
+        owner = CreateWindowExA(0, "BridgeTestDialog", "host", WS_OVERLAPPEDWINDOW, 0, 0, 200, 100, NULL, NULL,
+                                wc.hInstance, NULL);
+        frame = CreateWindowExA(0, "BridgeTestDialog", "VST Plugin - test", WS_POPUP | WS_CAPTION | WS_SYSMENU, 100,
+                                100, 620, 260, owner, NULL, wc.hInstance, NULL);
+        CreateWindowExA(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE, 520, 200, 80, 24, frame, (HMENU)(INT_PTR)1,
+                        wc.hInstance, NULL);
+        CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE, 430, 200, 80, 24, frame, (HMENU)(INT_PTR)2,
+                        wc.hInstance, NULL);
+        CreateWindowExA(0, "BUTTON", "&Preview", WS_CHILD | WS_VISIBLE, 340, 200, 80, 24, frame, (HMENU)(INT_PTR)100,
+                        wc.hInstance, NULL);
+        ShowWindow(frame, SW_SHOW);
+        pump(300);
+
         fx->dispatcher(fx, FX_EDIT_GET_RECT, 0, 0, &rect, 0);
         opened = fx->dispatcher(fx, FX_EDIT_OPEN, 0, 0, frame, 0);
         printf("editor: open returned %d (1 = the plugin's own window is showing)\n", (int)opened);
-        Sleep(1500);
+        pump(1500);
+        hidden = !IsWindowVisible(frame);
+        printf("host dialog hidden while the plugin's window is up: %s\n", hidden ? "yes" : "no");
+
+        /* Clicks on the plugin window's buttons must reach the host's buttons. */
+        fx->dispatcher(fx, FX_PRIVATE_TEST_ACTION, AUBR_ACT_PREVIEW, 0, NULL, 0);
+        pump(800);
+        fx->dispatcher(fx, FX_PRIVATE_TEST_ACTION, AUBR_ACT_OK, 0, NULL, 0);
+        pump(800);
+        printf("host buttons pressed: preview %d, ok %d, cancel %d\n", g_previewClicks, g_okClicks, g_cancelClicks);
+
+        fx->dispatcher(fx, FX_PRIVATE_TEST_ACTION, AUBR_ACT_SHOW_HOST, 0, NULL, 0);
+        pump(800);
+        back = IsWindowVisible(frame);
+        printf("host dialog back when asked for: %s\n", back ? "yes" : "no");
+
         fx->dispatcher(fx, FX_EDIT_CLOSE, 0, 0, NULL, 0);
         if (frame) DestroyWindow(frame);
+        if (owner) DestroyWindow(owner);
+        if (!hidden) {
+            printf("FAIL: the host dialog stayed visible\n");
+            failures++;
+        }
+        if (g_previewClicks != 1 || g_okClicks != 1 || g_cancelClicks != 0) {
+            printf("FAIL: the host's buttons were not pressed as asked\n");
+            failures++;
+        }
+        if (!back) {
+            printf("FAIL: the host dialog did not come back\n");
+            failures++;
+        }
         if (!rect) {
             printf("FAIL: no panel size reported\n");
             failures++;

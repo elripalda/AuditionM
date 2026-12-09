@@ -624,6 +624,11 @@ start_bridge() {
     generate_standins auto >/dev/null || progress_stop
     register_vst_folder
     export AUBRIDGE_PORT="$BRIDGE_PORT"
+    # By default Audition's own effect dialog is hidden while a plugin's window
+    # is up, because that window has its own Preview, Cancel and OK.
+    if [ -f "$DATA_DIR/.keep-plugin-dialog" ]; then
+        export AUBRIDGE_KEEP_DIALOG=1
+    fi
     # The helper ends by itself when the app's main process ($PPID) has gone.
     "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$PPID" >>"$LOG_DIR/bridge.log" 2>&1 &
     log "bridge: helper started on port $BRIDGE_PORT"
@@ -812,7 +817,7 @@ maintenance_menu() {
     choice="$(/usr/bin/osascript \
         -e 'on run argv' \
         -e 'activate' \
-        -e 'set r to choose from list {"Start Audition", "Save a problem report to the Desktop", "Turn detailed audio logging on or off", "Switch between the modern and the classic font", "Choose which plugin makers appear in Audition", "Rebuild the list of Mac plugins", "Import a transfer package again", "Start over with a fresh setup (keeps a backup)", "Show log files"} with title (item 1 of argv) with prompt "Maintenance" default items {"Start Audition"}' \
+        -e 'set r to choose from list {"Start Audition", "Save a problem report to the Desktop", "Turn detailed audio logging on or off", "Switch between the modern and the classic font", "Show or hide the Audition effect dialog beside plugin windows", "Choose which plugin makers appear in Audition", "Rebuild the list of Mac plugins", "Import a transfer package again", "Start over with a fresh setup (keeps a backup)", "Show log files"} with title (item 1 of argv) with prompt "Maintenance" default items {"Start Audition"}' \
         -e 'if r is false then return "cancel"' \
         -e 'return item 1 of r' \
         -e 'end run' \
@@ -840,6 +845,16 @@ maintenance_menu() {
             else
                 printf 'classic\n' >"$DATA_DIR/.font-choice"
                 alert "The classic font is back. Open Audition again to see it."
+            fi
+            exit 0
+            ;;
+        "Show or hide the Audition effect dialog"*)
+            if [ -f "$DATA_DIR/.keep-plugin-dialog" ]; then
+                rm -f "$DATA_DIR/.keep-plugin-dialog"
+                alert "Audition's effect dialog will be hidden while a plugin's own window is open. Open Audition again for this to apply."
+            else
+                : >"$DATA_DIR/.keep-plugin-dialog"
+                alert "Audition's effect dialog will stay visible beside plugin windows. Open Audition again for this to apply."
             fi
             exit 0
             ;;

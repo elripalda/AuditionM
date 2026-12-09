@@ -83,6 +83,12 @@ enum {
     FX_GET_VST_VERSION = 58
 };
 
+/*
+ * Not part of the interface: an opcode private to this project, used by its
+ * own test host to stand in for a click on the plugin's Mac window.
+ */
+#define FX_PRIVATE_TEST_ACTION 0x41554252
+
 /* host callback opcodes (plug-in to host) */
 enum { HOST_AUTOMATE = 0, HOST_VERSION = 1 };
 

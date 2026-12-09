@@ -64,14 +64,24 @@ echo "==> Session app (what the Mac shows while Audition is running)"
 # through it. It finds the rest of Wine through its Contents/lib link.
 # The native stub still stays alive as its parent, so microphone requests are
 # made for this app and use the text in this app's Info.plist.
+#
+# bin/wine is only a starter that hands over to the real loader in
+# lib/wine/x86_64-unix, so wrapping bin/wine does not work: the program that
+# ends up running is the other file. The bundle therefore holds a copy of the
+# real loader. That loader looks for ntdll.so beside itself first, so a link
+# to it sits there too; everything else Wine finds from ntdll.so's real place.
 SESSION="$RES/Audition '04.app"
+UNIXLIB="$RES/wine/lib/wine/x86_64-unix"
+test -f "$UNIXLIB/wine"
+test -f "$UNIXLIB/ntdll.so"
 mkdir -p "$SESSION/Contents/MacOS" "$SESSION/Contents/Resources"
-cp "$RES/wine/bin/wine" "$SESSION/Contents/MacOS/wine"
-ln -s ../../wine/lib "$SESSION/Contents/lib"
+cp "$UNIXLIB/wine" "$SESSION/Contents/MacOS/wine"
+ln -s ../../../wine/lib/wine/x86_64-unix/ntdll.so "$SESSION/Contents/MacOS/ntdll.so"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" "$SRC/SessionInfo.plist" >"$SESSION/Contents/Info.plist"
 plutil -lint "$SESSION/Contents/Info.plist"
 printf 'APPL????' >"$SESSION/Contents/PkgInfo"
-test -f "$SESSION/Contents/lib/wine/x86_64-unix/ntdll.so"
+test -f "$SESSION/Contents/MacOS/ntdll.so"
+echo "    real loader: $(file -b "$SESSION/Contents/MacOS/wine" | head -n 1)"
 {
     otool -P "$RES/wine/bin/wine" || true
 } >"$WORK/loader-info.txt" 2>/dev/null

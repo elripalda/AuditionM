@@ -21,6 +21,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,8 +51,52 @@ typedef struct {
     UInt32 blockInputs;
     UInt32 sliceOffset;
     char name[64];
-    void *window; /* retained NSWindow showing the plugin's own interface, or NULL */
+    void *window;             /* retained NSWindow showing the plugin's own interface, or NULL */
+    void *bar;                /* retained BarController for the buttons under it, or NULL */
+    atomic_int pendingAction; /* an AUBR_ACT_* waiting to be fetched by the stand-in */
+    BOOL previewing;          /* what the host last said about its preview */
 } Conn;
+
+/* Height of the strip of buttons under the plugin's interface. */
+#define BAR_HEIGHT 44
+
+/*
+ * The buttons under the plugin's interface. They do nothing themselves: each
+ * leaves a note for the stand-in, which presses the real button in the host's
+ * dialog. Closing the window brings the host's dialog back, so the user is
+ * never left without a way to finish.
+ */
+@interface BarController : NSObject <NSWindowDelegate>
+@property(nonatomic, assign) Conn *conn;
+@property(nonatomic, strong) NSButton *previewButton;
+@end
+
+@implementation BarController
+- (void)leave:(int)action {
+    if (self.conn) atomic_store(&self.conn->pendingAction, action);
+}
+- (void)preview:(id)sender {
+    (void)sender;
+    [self leave:AUBR_ACT_PREVIEW];
+}
+- (void)ok:(id)sender {
+    (void)sender;
+    [self leave:AUBR_ACT_OK];
+}
+- (void)cancel:(id)sender {
+    (void)sender;
+    [self leave:AUBR_ACT_CANCEL];
+}
+- (void)showHost:(id)sender {
+    (void)sender;
+    [self leave:AUBR_ACT_SHOW_HOST];
+}
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    [self leave:AUBR_ACT_SHOW_HOST];
+    return YES;
+}
+@end
 
 /* YES once the main thread runs an application event loop (serving mode). */
 static BOOL g_gui;
@@ -368,12 +413,45 @@ static void fit_window(NSWindow *window, NSView *view, const char *when) {
     NSSize size = natural_size(view, when);
     if (!NSEqualSizes(view.frame.size, size)) [view setFrameSize:size];
     NSRect old = window.frame;
-    NSRect wanted = [window frameRectForContentRect:NSMakeRect(0, 0, size.width, size.height)];
+    /* Room for the strip of buttons underneath, and wide enough to hold them. */
+    CGFloat width = size.width < 440 ? 440 : size.width;
+    NSRect wanted = [window frameRectForContentRect:NSMakeRect(0, 0, width, size.height + BAR_HEIGHT)];
     wanted.origin.x = old.origin.x;
     wanted.origin.y = NSMaxY(old) - wanted.size.height;
     if (!NSEqualRects(wanted, old)) [window setFrame:wanted display:YES];
     [view setFrameOrigin:NSMakePoint(0, window.contentView.bounds.size.height - size.height)];
     busy = NO;
+}
+
+/* Builds the strip of buttons along the bottom of the plugin's window. Main thread only. */
+static BarController *make_bar(Conn *c, NSView *container) {
+    BarController *bar = [[BarController alloc] init];
+    bar.conn = c;
+
+    NSView *strip = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, container.bounds.size.width, BAR_HEIGHT)];
+    strip.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+
+    NSButton *ok = [NSButton buttonWithTitle:@"OK" target:bar action:@selector(ok:)];
+    ok.keyEquivalent = @"\r";
+    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:bar action:@selector(cancel:)];
+    NSButton *preview = [NSButton buttonWithTitle:@"Preview" target:bar action:@selector(preview:)];
+    NSButton *presets = [NSButton buttonWithTitle:@"Presets..." target:bar action:@selector(showHost:)];
+
+    /* OK at the far right, as on a Mac; Presets at the far left. */
+    CGFloat right = strip.bounds.size.width - 12;
+    for (NSButton *button in @[ok, cancel, preview]) {
+        button.frame = NSMakeRect(right - 96, 8, 96, 28);
+        button.autoresizingMask = NSViewMinXMargin;
+        [strip addSubview:button];
+        right -= 104;
+    }
+    presets.frame = NSMakeRect(12, 8, 110, 28);
+    presets.autoresizingMask = NSViewMaxXMargin;
+    [strip addSubview:presets];
+
+    [container addSubview:strip];
+    bar.previewButton = preview;
+    return bar;
 }
 
 /* Opens (or brings back) the plugin's window. Called from a connection thread. */
@@ -400,10 +478,15 @@ static BOOL show_editor(Conn *c) {
               window.hidesOnDeactivate = NO;
               /* The interface sits in a plain container, pinned to its top edge,
                  so the window never squeezes or stretches it. */
-              NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, wanted.width, wanted.height)];
+              NSView *container =
+                  [[NSView alloc] initWithFrame:NSMakeRect(0, 0, wanted.width, wanted.height + BAR_HEIGHT)];
               window.contentView = container;
               view.autoresizingMask = NSViewMinYMargin;
               [container addSubview:view];
+              /* Preview, Cancel and OK live here, so the host's own dialog can stay hidden. */
+              BarController *bar = make_bar(c, container);
+              window.delegate = bar;
+              c->bar = (__bridge_retained void *)bar;
               [window center];
               fit_window(window, view, "placed");
               /* Some plugins resize their interface themselves; follow them. */
@@ -438,12 +521,22 @@ static BOOL show_editor(Conn *c) {
 /* Hides the window, or with destroy=YES closes it for good (before the unit goes). */
 static void hide_editor(Conn *c, BOOL destroy) {
     void *ref = c->window;
+    void *barRef = destroy ? c->bar : NULL;
     if (!ref) return;
-    if (destroy) c->window = NULL;
+    if (destroy) {
+        c->window = NULL;
+        c->bar = NULL;
+    }
     dispatch_sync(dispatch_get_main_queue(), ^{
       @autoreleasepool {
           if (destroy) {
               NSWindow *window = (__bridge_transfer NSWindow *)ref;
+              window.delegate = nil;
+              if (barRef) {
+                  /* The buttons must stop pointing at a connection that is going away. */
+                  BarController *bar = (__bridge_transfer BarController *)barRef;
+                  bar.conn = NULL;
+              }
               [window orderOut:nil];
               window.contentView = nil;
               [window close];
@@ -673,6 +766,26 @@ static void *serve(void *arg) {
                         hide_editor(c, NO);
                         sent = reply(c->fd, 0, 0, 0, NULL, 0);
                     }
+                    break;
+
+                case AUBR_POLL_ACTION: {
+                    /* Hand over whatever button was clicked on the plugin's window. */
+                    int action = atomic_exchange(&c->pendingAction, AUBR_ACT_NONE);
+                    BOOL previewing = req.a != 0;
+                    if (previewing != c->previewing && c->bar) {
+                        c->previewing = previewing;
+                        BarController *bar = (__bridge BarController *)c->bar;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                          bar.previewButton.title = previewing ? @"Stop" : @"Preview";
+                        });
+                    }
+                    sent = reply(c->fd, 0, (uint32_t)action, 0, NULL, 0);
+                    break;
+                }
+
+                case AUBR_TEST_ACTION:
+                    atomic_store(&c->pendingAction, (int)req.a);
+                    sent = reply(c->fd, 0, 0, 0, NULL, 0);
                     break;
 
                 case AUBR_PING:

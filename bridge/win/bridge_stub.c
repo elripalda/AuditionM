@@ -51,7 +51,10 @@ typedef struct Bridge {
     void *chunk; /* last state handed to the host */
     int everTried; /* connecting on demand: when it was last attempted */
     DWORD lastAttempt;
-    HWND editor; /* the small panel shown inside the host's effect dialog */
+    HWND editor;     /* the small panel shown inside the host's effect dialog */
+    HWND hostDialog; /* that dialog itself */
+    int wantHidden;  /* keep the host's dialog out of sight while the plugin's window is up */
+    int pollFailures;
     struct {
         int16_t top, left, bottom, right;
     } rect;
@@ -406,7 +409,102 @@ static const char TEXT_OPEN[] =
 static const char TEXT_FAILED[] =
     "The plugin's own window could not be opened.\nPreview and OK still work with its current settings.";
 
+/*
+ * The plugin's Mac window carries its own Preview, Cancel and OK buttons, so
+ * the host's dialog can stay out of sight. A timer on the panel asks the
+ * helper what was clicked and presses the matching button in the host's
+ * dialog. Whenever that cannot work, the host's dialog is shown again, so the
+ * user always has a way to finish.
+ */
+#define ID_POLL_TIMER 1
+
+typedef struct {
+    const char *first;
+    const char *second;
+    HWND found;
+} ButtonSearch;
+
+static BOOL CALLBACK match_button(HWND child, LPARAM param) {
+    ButtonSearch *search = (ButtonSearch *)param;
+    char kind[32], text[64], plain[64];
+    int i, j = 0;
+
+    if (!GetClassNameA(child, kind, sizeof(kind)) || lstrcmpiA(kind, "Button")) return TRUE;
+    text[0] = 0;
+    GetWindowTextA(child, text, sizeof(text));
+    for (i = 0; text[i] && j < (int)sizeof(plain) - 1; i++) {
+        if (text[i] != '&') plain[j++] = text[i]; /* "&" only marks a keyboard shortcut */
+    }
+    plain[j] = 0;
+    if (!lstrcmpiA(plain, search->first) || (search->second && !lstrcmpiA(plain, search->second))) {
+        search->found = child;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* A button of the host's dialog, by either of two captions. */
+static HWND find_button(HWND dialog, const char *first, const char *second) {
+    ButtonSearch search;
+    search.first = first;
+    search.second = second;
+    search.found = NULL;
+    if (dialog) EnumChildWindows(dialog, match_button, (LPARAM)&search);
+    return search.found;
+}
+
+static void show_host(Bridge *b) {
+    b->wantHidden = 0;
+    if (b->hostDialog && IsWindow(b->hostDialog)) {
+        ShowWindow(b->hostDialog, SW_SHOW);
+        SetForegroundWindow(b->hostDialog);
+    }
+}
+
+static void poll_actions(Bridge *b) {
+    AubrReply reply;
+    HWND button = NULL;
+    int previewing;
+
+    if (!b->hostDialog || !IsWindow(b->hostDialog)) return;
+    /* The host shows its dialog after asking for this panel, so hide it from here. */
+    if (b->wantHidden && IsWindowVisible(b->hostDialog)) ShowWindow(b->hostDialog, SW_HIDE);
+
+    previewing = !find_button(b->hostDialog, "Preview", NULL) && find_button(b->hostDialog, "Stop", NULL);
+    if (!call(b, AUBR_POLL_ACTION, previewing ? 1 : 0, 0, NULL, 0, &reply, NULL, 0, NULL)) {
+        if (++b->pollFailures >= 3) show_host(b);
+        return;
+    }
+    b->pollFailures = 0;
+
+    switch (reply.a) {
+    case AUBR_ACT_PREVIEW:
+        button = find_button(b->hostDialog, "Preview", "Stop");
+        break;
+    case AUBR_ACT_OK:
+        button = find_button(b->hostDialog, "OK", NULL);
+        break;
+    case AUBR_ACT_CANCEL:
+        button = find_button(b->hostDialog, "Cancel", NULL);
+        break;
+    case AUBR_ACT_SHOW_HOST:
+        show_host(b);
+        return;
+    default:
+        return;
+    }
+    if (button)
+        PostMessageA(GetParent(button), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(button), BN_CLICKED), (LPARAM)button);
+    else
+        show_host(b);
+}
+
 static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_TIMER && wparam == ID_POLL_TIMER) {
+        Bridge *b = (Bridge *)GetWindowLongPtrA(window, GWLP_USERDATA);
+        if (b) poll_actions(b);
+        return 0;
+    }
     if (message == WM_COMMAND && LOWORD(wparam) == ID_SHOW_BUTTON) {
         Bridge *b = (Bridge *)GetWindowLongPtrA(window, GWLP_USERDATA);
         if (b) {
@@ -451,14 +549,36 @@ static intptr_t editor_open(Bridge *b, HWND parent) {
     child = CreateWindowExA(0, "BUTTON", "Show the plugin window", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 10, 58, 190,
                             26, b->editor, (HMENU)(INT_PTR)ID_SHOW_BUTTON, g_module, NULL);
     if (child) SendMessageA(child, WM_SETFONT, (WPARAM)font, TRUE);
+
+    /*
+     * Hide the host's dialog only when it is clearly one: a separate window
+     * owned by another, with OK and Cancel buttons to press on the user's
+     * behalf. Otherwise leave everything visible.
+     */
+    b->hostDialog = GetAncestor(parent, GA_ROOT);
+    b->pollFailures = 0;
+    b->wantHidden = 0;
+    if (shown && b->hostDialog && GetWindow(b->hostDialog, GW_OWNER) && find_button(b->hostDialog, "OK", NULL) &&
+        find_button(b->hostDialog, "Cancel", NULL)) {
+        char keep[8];
+        DWORD n = GetEnvironmentVariableA("AUBRIDGE_KEEP_DIALOG", keep, sizeof(keep));
+        if (!(n > 0 && n < sizeof(keep) && keep[0] == '1')) b->wantHidden = 1;
+    }
+    SetTimer(b->editor, ID_POLL_TIMER, 150, NULL);
     return shown ? 1 : 2;
 }
 
 static void editor_close(Bridge *b) {
     if (b->editor) {
+        KillTimer(b->editor, ID_POLL_TIMER);
         DestroyWindow(b->editor);
         b->editor = NULL;
     }
+    /* Should the host keep its dialog open after this, it must not stay hidden. */
+    if (b->wantHidden && b->hostDialog && IsWindow(b->hostDialog) && !IsWindowVisible(b->hostDialog))
+        ShowWindow(b->hostDialog, SW_SHOW);
+    b->wantHidden = 0;
+    b->hostDialog = NULL;
     if (b->connected) call(b, AUBR_SHOW_EDITOR, 0, 0, NULL, 0, NULL, NULL, 0, NULL);
 }
 
@@ -489,6 +609,10 @@ static intptr_t __cdecl dispatcher(AEffect *fx, int32_t opcode, int32_t index, i
 
     case FX_EDIT_IDLE:
         return 0;
+
+    case FX_PRIVATE_TEST_ACTION:
+        /* Automated tests only: queue an action as if a button had been clicked. */
+        return call(b, AUBR_TEST_ACTION, (uint32_t)index, 0, NULL, 0, NULL, NULL, 0, NULL) ? 1 : 0;
 
     case FX_CLOSE:
         editor_close(b);
