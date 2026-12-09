@@ -81,4 +81,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/*.zip \
             --draft \
             --title "AuditionM $GITHUB_REF_NAME" \
-            --notes "App shell with Wine inside. Contains no Adobe software: on first launch it imports your own Audition15-Transfer.zip. See the README for install steps."
+            --notes "Draft build, visible only to the project's owner until published. Contains no Adobe software: it sets itself up from your own Audition15-Transfer.zip. See the README for install steps."

@@ -51,10 +51,16 @@ identifier is `local.audition15.mac`, and the data and log folders are named
 `Audition 1.5`.
 
 Artwork: the owner supplied the speaker picture (`docs/brand/speaker.png`) and
-says it is their own. `mac/AppIcon-1024.png` is the app icon made from it;
-`docs/card.png` is the card at the top of the README, sized for GitHub's social
-preview. The waveform backdrop is `docs/brand/wave.svg`. The look: black
-waveform display, mint green `#4fe3a1`, dark glass panels, serif wordmark.
+says it is their own. The icon is that speaker alone on a plain tile, by the
+owner's wish: no waveform on the icon, white tile in light mode, dark tile in
+dark mode. `mac/AppIcon.icon` is the layered form macOS 26 draws itself
+(light, dark, clear, tinted); its `icon.json` was written by hand from
+examples of what Apple's Icon Composer saves, since Apple publishes no
+description of the format. `mac/AppIcon-1024.png` is the single-picture light
+look for older systems. `docs/card.png` is the card at the top of the README,
+sized for GitHub's social preview; the waveform backdrop is
+`docs/brand/wave.svg`. The look of everything else: black waveform display,
+mint green `#4fe3a1`, dark glass panels, serif wordmark.
 
 ## In-app shim (`shim/`)
 
