@@ -16,8 +16,14 @@ on:
         description: "yes = also build the whole app and run a real first start (slow)."
         default: "no"
         type: string
+  # By itself only when something the native part is made of has changed.
   push:
-    branches: ["feature/**"]
+    branches: [main, "feature/**"]
+    paths:
+      - "mac/app/**"
+      - "mac/assets/**"
+      - "mac/launcher.sh"
+      - ".github/workflows/ui.yml"
 
 permissions:
   contents: read
