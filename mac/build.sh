@@ -125,7 +125,14 @@ echo "    helper   : $(file -b "$RES/bridge/aubridge-host" | head -n 1)"
 echo "    stand-in : $(file -b "$RES/bridge/aubridge.dll")"
 
 echo "==> Icon"
-if python3 "$SRC/make_icon.py" "$WORK/icon-1024.png"; then
+# The icon is a finished 1024 px picture kept beside this script (the speaker
+# on a glass tile). make_icon.py draws a plain stand-in if that file is missing.
+if [ -f "$SRC/AppIcon-1024.png" ]; then
+    cp "$SRC/AppIcon-1024.png" "$WORK/icon-1024.png"
+else
+    python3 "$SRC/make_icon.py" "$WORK/icon-1024.png" || true
+fi
+if [ -f "$WORK/icon-1024.png" ]; then
     ICONSET="$WORK/AppIcon.iconset"
     mkdir -p "$ICONSET"
     for size in 16 32 128 256 512; do

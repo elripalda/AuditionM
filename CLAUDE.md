@@ -45,6 +45,12 @@ so existing setups carry over: the executable is `Audition15`, the bundle
 identifier is `local.audition15.mac`, and the data and log folders are named
 `Audition 1.5`.
 
+Artwork: the owner supplied the speaker picture (`docs/brand/speaker.png`) and
+says it is their own. `mac/AppIcon-1024.png` is the app icon made from it;
+`docs/card.png` is the card at the top of the README, sized for GitHub's social
+preview. The waveform backdrop is `docs/brand/wave.svg`. The look: black
+waveform display, mint green `#4fe3a1`, dark glass panels, serif wordmark.
+
 ## Plugin bridge (`bridge/`)
 
 Audition's VST host only loads 32-bit Windows DLLs and calls an entry point

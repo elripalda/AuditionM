@@ -1,5 +1,7 @@
 # AuditionM
 
+![AuditionM: run your own copy of Adobe Audition 1.5 on a Mac, with your Mac plugins inside](docs/card.png)
+
 Run your own copy of Adobe Audition 1.5 (2004) on an Apple silicon Mac as a
 standalone app, and use the Audio Unit plugins installed on that Mac inside it.
 
