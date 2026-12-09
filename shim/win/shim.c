@@ -393,8 +393,9 @@ static void find_and_attach_frame(void) {
         if (GetClassNameA(found, class_name, sizeof(class_name)) <= 0) {
             class_name[0] = 0;
         }
-        shim_log("main window %p attached (%s, window menu %s, class \"%s\", takes dropped files: %s)", (void *)found,
-                 frame_unicode ? "unicode" : "ansi", hide_window_menu ? "hidden" : "kept", class_name,
+        shim_log("main window %p attached (%s, window menu %s, class \"%s\", style %08lx/%08lx, takes dropped files: %s)",
+                 (void *)found, frame_unicode ? "unicode" : "ansi", hide_window_menu ? "hidden" : "kept", class_name,
+                 (unsigned long)GetWindowLongW(found, GWL_STYLE), (unsigned long)GetWindowLongW(found, GWL_EXSTYLE),
                  (GetWindowLongW(found, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) ? "yes" : "no");
     }
     if (hide_window_menu) {
