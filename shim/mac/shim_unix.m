@@ -134,6 +134,12 @@ static pthread_mutex_t popup_lock = PTHREAD_MUTEX_INITIALIZER;
 static AMPopupRequest *popup_current; /* one at a time: a menu is modal */
 static uint32_t popup_next_token;
 
+/* The object in Wine's Mac driver that runs the application, and the icon it made from the Windows program. */
+@protocol AMWineController
++ (id)sharedController;
+- (NSImage *)applicationIcon;
+@end
+
 /* Wine's Mac driver keeps each window's Windows handle in this property. */
 @protocol AMWineWindow
 - (void *)hwnd;
@@ -160,9 +166,8 @@ static BOOL isMine(NSMenuItem *item) {
 @property(nonatomic, strong) NSDictionary<NSString *, NSString *> *pluginMakers;
 @property(nonatomic) time_t pluginMakersStamp;
 @property(nonatomic, copy) NSString *lastGrouping;
-@property(nonatomic, strong) NSImage *appIcon;
 @property(nonatomic) BOOL ownIcon;
-@property(nonatomic) NSUInteger iconResets;
+@property(nonatomic) BOOL iconTaken;
 @property(nonatomic) NSUInteger shownMenus;
 @property(nonatomic, strong) NSHashTable<NSMenu *> *openMenus;
 @property(nonatomic, strong) AMPopupRequest *popupRequest; /* the right-click menu on screen, if any */
@@ -212,20 +217,21 @@ static BOOL isMine(NSMenuItem *item) {
 
 /*
  * The Mac driver gives the running program the icon stored in the Windows
- * program file. Take that away again, so the Dock and the app switcher show
- * the app's own icon, which follows light and dark mode. The driver may set
- * its icon more than once, so this is checked now and then; the count is a
- * guard against going back and forth forever.
+ * program file, and may do so again later. Whenever the icon showing is the
+ * driver's, take it away, so the Dock and the app switcher show the app's
+ * own icon, which follows light and dark mode.
  */
 - (void)applyIcon {
-    if (!self.ownIcon || self.iconResets > 40 || [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+    if (!self.ownIcon || [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
         return;
     }
-    NSImage *current = NSApp.applicationIconImage;
-    if (self.appIcon == nil || current != self.appIcon) {
+    Class<AMWineController> driver = NSClassFromString(@"WineApplicationController");
+    id<AMWineController> controller = [(id)driver respondsToSelector:@selector(sharedController)] ? [driver sharedController] : nil;
+    NSImage *driverIcon = [(id)controller respondsToSelector:@selector(applicationIcon)] ? [controller applicationIcon] : nil;
+
+    if (!self.iconTaken || (driverIcon != nil && NSApp.applicationIconImage == driverIcon)) {
         NSApp.applicationIconImage = nil; /* nil means: the icon the app bundle declares */
-        self.appIcon = NSApp.applicationIconImage;
-        self.iconResets++;
+        self.iconTaken = YES;
     }
 }
 
@@ -1218,9 +1224,17 @@ static NTSTATUS shim_popup_begin(void *args) {
         pthread_mutex_unlock(&popup_lock);
         begin->token = request.token;
 
-        dispatch_async(dispatch_get_main_queue(), ^{
+        /*
+         * Through the run loop, not the main dispatch queue: showing a menu
+         * does not return until the menu has gone, and the main dispatch
+         * queue runs nothing else while one of its blocks is still running.
+         * That would hold up everything else this file sends to the main
+         * thread for as long as the menu is open.
+         */
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
           [[AMShim shared] showPopup:request];
         });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
     }
     return STATUS_SUCCESS;
 }
