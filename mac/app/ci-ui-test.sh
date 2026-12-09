@@ -169,10 +169,11 @@ flow() {
 }
 
 # A real first start of the whole app: setup window, the three steps with the
-# real Wine set-up and import, splash, start. Audition itself is a placeholder
-# file here, so the start ends at once; what is checked is everything before.
+# real Wine set-up and import, splash, start. In place of Audition the package
+# holds a small Windows program of our own that shows one window for fifteen
+# seconds, so the hand-over from the splash to a real window is checked too.
 full() {
-    local app="${1:?usage: ci-ui-test.sh full path/to/AuditionM.app}" T status=0 shooter
+    local app="${1:?usage: ci-ui-test.sh full path/to/AuditionM.app}" T status=0 shooter count
     local bin="$app/Contents/MacOS/Audition15"
     T="$(cd "$(mktemp -d)" && pwd -P)"
     make_package "$T"
@@ -182,14 +183,25 @@ full() {
         softwareupdate --install-rosetta --agree-to-license
     fi
 
+    echo "==> Stand-in for Audition (a window for fifteen seconds)"
+    i686-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -o "$T/pkg/app/Audition.exe" "$ROOT/mac/app/ci-window.c"
+    echo "    $(file -b "$T/pkg/app/Audition.exe")"
+    rm -f "$T/Audition15-Transfer.zip"
+    (cd "$T/pkg" && zip -qr "$T/Audition15-Transfer.zip" .)
+
     export AUDITION15_DATA_DIR="$T/data" AUDITION15_LOG_DIR="$T/logs" WINEDEBUG=-all
     export AUDITIONM_UI_TEST=1 AUDITIONM_UI_TEST_PACKAGE="$T/Audition15-Transfer.zip"
     export AUDITIONM_UI_AUTO_ANSWER=2.5 AUDITIONM_SKIP_MIC=1
 
+    # A picture every three seconds, and which app is in front at that moment.
+    : >"$OUT/full-front.txt"
     (
         n=0
         while [ "$n" -lt 200 ]; do
             screencapture -x -t jpg "$OUT/full-$(printf '%03d' "$n").jpg" 2>/dev/null || true
+            front="$(lsappinfo front 2>/dev/null || true)"
+            printf '%03d %s %s\n' "$n" "$(date '+%H:%M:%S')" \
+                "$(lsappinfo info -only bundleid -only name "$front" 2>/dev/null | tr '\n' ' ')" >>"$OUT/full-front.txt"
             sleep 3
             n=$((n + 1))
         done
@@ -200,18 +212,22 @@ full() {
     perl -e 'alarm 900; exec @ARGV' "$bin" >"$OUT/full-stub.txt" 2>&1 || status=$?
     kill "$shooter" 2>/dev/null || true
     wait "$shooter" 2>/dev/null || true
-    echo "    exit status: $status"
+    echo "    exit status: $status (0 expected: the stand-in closes by itself)"
     echo "--- launcher.log"
     cat "$T/logs/launcher.log" || true
     echo "--- what the app printed"
     tail -n 20 "$OUT/full-stub.txt" || true
+    echo "--- which app was in front, every three seconds"
+    cut -c1-150 "$OUT/full-front.txt" || true
 
     WINEPREFIX="$T/data/prefix" "$app/Contents/Resources/wine/bin/wineserver" -k >/dev/null 2>&1 || true
     grep -q 'import finished' "$T/logs/launcher.log"
     grep -q 'starting Audition.exe' "$T/logs/launcher.log"
     test -f "$T/data/prefix/drive_c/Program Files (x86)/Adobe/Audition 1.5/Audition.exe"
     test -f "$T/data/prefix/system.reg"
-    local count
+    [ "$status" = "0" ]
+    # The native part saw the stand-in's window and let go of the splash.
+    grep -q "window is on screen" "$OUT/full-stub.txt"
     count="$(ls "$OUT"/full-*.jpg 2>/dev/null | wc -l | tr -d ' ')"
     echo "    pictures taken: $count"
     echo "First-start test passed."

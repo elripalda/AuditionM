@@ -27,10 +27,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static NSString *const kSessionBundle = @"local.audition15.mac.session";
 static NSString *const kStarting = @"Starting Audition";
+
+/* The process that started this one, or 0. */
+static pid_t AMParentOf(pid_t pid) {
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    int name[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    memset(&info, 0, sizeof(info));
+    if (sysctl(name, 4, &info, &size, NULL, 0) != 0 || size == 0) {
+        return 0;
+    }
+    return info.kp_eproc.e_ppid;
+}
+
+/* Was this process started, directly or through others, by that one? */
+static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
+    if (ancestor <= 0) {
+        return NO;
+    }
+    for (int depth = 0; depth < 16 && pid > 1; depth++) {
+        if (pid == ancestor) {
+            return YES;
+        }
+        pid = AMParentOf(pid);
+    }
+    return NO;
+}
 
 @implementation AMApp {
     NSArray<NSString *> *_arguments;
@@ -472,7 +499,10 @@ static NSString *const kStarting = @"Starting Audition";
 
 #pragma mark Handing over to Audition
 
-/* The process that owns a normal window on screen and is called AuditionM, other than this one. */
+/*
+ * The process that owns a normal window on screen and is Audition: one called
+ * AuditionM other than this one, or any program the launcher started.
+ */
 - (pid_t)sessionWindowOwner {
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
                                                  kCGNullWindowID);
@@ -487,7 +517,10 @@ static NSString *const kStarting = @"Starting Audition";
             continue;
         }
         NSString *name = info[(__bridge NSString *)kCGWindowOwnerName];
-        if (![name isEqualToString:@"AuditionM"]) {
+        if ([name isEqualToString:@"aubridge-host"]) {
+            continue; /* the plugin helper's windows are not Audition's */
+        }
+        if (![name isEqualToString:@"AuditionM"] && !AMDescendsFrom(owner, _child)) {
             continue;
         }
         CGRect bounds = CGRectZero;
@@ -530,6 +563,9 @@ static NSString *const kStarting = @"Starting Audition";
     _watch = nil;
     if (owner != 0) {
         _sessionPid = owner;
+        fprintf(stderr, "AuditionM: Audition's window is on screen (process %d); the splash steps aside\n", (int)owner);
+    } else {
+        fprintf(stderr, "AuditionM: no window from Audition after 90 seconds; closing the splash\n");
     }
     /* Pass the foreground to Audition first, then take this app's windows away. */
     [self bringSessionForward];
