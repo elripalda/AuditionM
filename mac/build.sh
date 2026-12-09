@@ -56,16 +56,22 @@ ditto "$WINE_ROOT" "$RES/wine"
 rm -rf "$RES/wine/include" "$RES/wine/share/man"
 printf '%s\n%s\n' "$WINE_URL" "sha256:$WINE_SHA256" >"$RES/wine-source.txt"
 
-echo "==> Placing the main Wine loader beside the app's executable"
-# The Wine loader carries no microphone permission text of its own, so the
-# app is arranged for macOS to treat the running Audition as this app:
-#  - the native stub stays alive as Wine's parent, so permission requests are
-#    made for "Audition 1.5" and use the text in this app's Info.plist;
-#  - a copy of the loader sits in Contents/MacOS, so the Audition process
-#    counts as this app for its Dock name and icon. That copy finds the rest
-#    of Wine through the Contents/lib link.
-cp "$RES/wine/bin/wine" "$APP/Contents/MacOS/wine"
-ln -s Resources/wine/lib "$APP/Contents/lib"
+echo "==> Session app (what the Mac shows while Audition is running)"
+# The running Audition is a Wine process. macOS names a running program after
+# the app bundle whose main executable it is; a loader that merely sits inside
+# this app shows up as "Wine" in the menu bar and the Dock. So the loader gets
+# a small bundle of its own, named like the app, and Audition is started
+# through it. It finds the rest of Wine through its Contents/lib link.
+# The native stub still stays alive as its parent, so microphone requests are
+# made for this app and use the text in this app's Info.plist.
+SESSION="$RES/Audition '04.app"
+mkdir -p "$SESSION/Contents/MacOS" "$SESSION/Contents/Resources"
+cp "$RES/wine/bin/wine" "$SESSION/Contents/MacOS/wine"
+ln -s ../../wine/lib "$SESSION/Contents/lib"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" "$SRC/SessionInfo.plist" >"$SESSION/Contents/Info.plist"
+plutil -lint "$SESSION/Contents/Info.plist"
+printf 'APPL????' >"$SESSION/Contents/PkgInfo"
+test -f "$SESSION/Contents/lib/wine/x86_64-unix/ntdll.so"
 {
     otool -P "$RES/wine/bin/wine" || true
 } >"$WORK/loader-info.txt" 2>/dev/null
@@ -112,13 +118,16 @@ if python3 "$SRC/make_icon.py" "$WORK/icon-1024.png"; then
         sips -z "$double" "$double" "$WORK/icon-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
     done
     iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
+    cp "$RES/AppIcon.icns" "$SESSION/Contents/Resources/AppIcon.icns"
 else
     echo "warning: icon was not generated; the app will use the generic icon"
 fi
 
 echo "==> Signing (ad hoc, for this Mac's own use; not notarized)"
 xattr -cr "$APP"
-codesign --force --sign - "$APP/Contents/MacOS/wine"
+# The session app is sealed as part of this app's resources. It is not signed
+# as a bundle of its own, because its link to the shared Wine libraries points
+# outside it, which a bundle signature does not allow.
 if codesign --force --sign - "$APP" 2>"$WORK/codesign.log"; then
     codesign --verify --verbose=2 "$APP" 2>&1 | sed 's/^/    /' || true
 else

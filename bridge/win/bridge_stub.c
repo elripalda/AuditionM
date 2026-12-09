@@ -421,11 +421,15 @@ static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LP
 /* Returns 1 when the Mac-side window is showing, 2 when only the panel is. */
 static intptr_t editor_open(Bridge *b, HWND parent) {
     WNDCLASSA wc;
-    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HFONT font;
     HWND child;
     int shown;
 
     if (b->editor) return 1;
+    /* Use the host dialog's own font, so this panel reads like the rest of it. */
+    font = (HFONT)SendMessageA(parent, WM_GETFONT, 0, 0);
+    if (!font && GetParent(parent)) font = (HFONT)SendMessageA(GetParent(parent), WM_GETFONT, 0, 0);
+    if (!font) font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = editor_proc;
     wc.hInstance = g_module;

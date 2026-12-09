@@ -101,6 +101,14 @@ helper that hosts the real plugin.
 
 - **Keyboard:** Command works as Ctrl (Cmd+S saves, Cmd+Z undoes) and Option
   works as Alt.
+- **Font:** dialogs and menus use Lucida Grande by default. To try another
+  font installed on the Mac, or to go back to the 2004 look:
+
+  ```bash
+  "/Applications/Audition '04.app/Contents/MacOS/Audition15" --font "Verdana"
+  "/Applications/Audition '04.app/Contents/MacOS/Audition15" --font classic
+  ```
+
 - **Recording:** connect and select your audio interface before opening the
   app. Audition 1.5 shuts itself down if asked to record with no input device;
   the app warns you when the Mac has none.

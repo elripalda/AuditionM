@@ -17,7 +17,7 @@ WINE="$WINE_HOME/bin/wine"
 WINESERVER="$WINE_HOME/bin/wineserver"
 # A copy of the Wine loader that sits beside the app's own executable, so
 # macOS treats the running Audition as this app (Dock name and icon).
-WINE_MAIN="$(dirname "$RES")/MacOS/wine"
+WINE_MAIN="$RES/$APP_NAME.app/Contents/MacOS/wine"
 [ -x "$WINE_MAIN" ] || WINE_MAIN="$WINE"
 
 DATA_DIR="${AUDITION15_DATA_DIR:-$HOME/Library/Application Support/Audition 1.5}"
@@ -333,25 +333,40 @@ Save a problem report to your Desktop? It gathers the log files and opens a shor
 # Look and feel
 # ----------------------------------------------------------------------------
 
-# set_font modern|classic
-# "modern" swaps the 2004 dialog and menu fonts for a smoothed Mac font.
+# The Mac font used for "modern". Lucida Grande was drawn for small interface
+# text, so it stays sturdy at the 8-point size Audition's dialogs ask for.
+# (Helvetica Neue was tried first and came out too thin to read.)
+MODERN_FONT="Lucida Grande"
+
+# Turns a font choice into a font family: "modern" is the default Mac font,
+# "classic" stays "classic", anything else is taken as a font's name.
+font_family() {
+    case "$1" in
+        modern | '') printf '%s' "$MODERN_FONT" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# set_font "Font Name" | classic
+# Swaps the 2004 dialog and menu fonts for the named, smoothed font, or with
 # "classic" puts the original fonts back. Takes effect the next time Audition
 # starts.
 set_font() {
-    local file="$DATA_DIR/font.reg"
+    local file="$DATA_DIR/font.reg" face="$1"
     {
         printf 'REGEDIT4\r\n\r\n'
         printf '[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]\r\n'
-        if [ "$1" = "modern" ]; then
-            printf '"MS Sans Serif"="Helvetica Neue"\r\n'
-            printf '"Microsoft Sans Serif"="Helvetica Neue"\r\n'
-            printf '"Tahoma"="Helvetica Neue"\r\n'
-            printf '"MS Shell Dlg"="Helvetica Neue"\r\n'
-            printf '"MS Shell Dlg 2"="Helvetica Neue"\r\n\r\n'
+        if [ "$face" != "classic" ]; then
+            printf '"MS Sans Serif"="%s"\r\n' "$face"
+            printf '"Microsoft Sans Serif"="%s"\r\n' "$face"
+            printf '"Tahoma"="%s"\r\n' "$face"
+            printf '"MS Shell Dlg"="%s"\r\n' "$face"
+            printf '"MS Shell Dlg 2"="%s"\r\n\r\n' "$face"
             printf '[HKEY_CURRENT_USER\\Control Panel\\Desktop]\r\n'
             printf '"FontSmoothing"="2"\r\n'
             printf '"FontSmoothingType"=dword:00000001\r\n'
-            printf '"FontSmoothingGamma"=dword:00000578\r\n\r\n'
+            # A lower gamma gives the smoothed letters heavier strokes.
+            printf '"FontSmoothingGamma"=dword:000003e8\r\n\r\n'
         else
             printf '"MS Sans Serif"=-\r\n'
             printf '"Microsoft Sans Serif"=-\r\n'
@@ -367,7 +382,8 @@ set_font() {
 apply_font_choice() {
     local wanted
     [ -f "$DATA_DIR/.font-choice" ] || printf 'modern\n' >"$DATA_DIR/.font-choice"
-    wanted="$(cat "$DATA_DIR/.font-choice")"
+    # Compare by the actual font, so a new default reaches existing setups.
+    wanted="$(font_family "$(head -n 1 "$DATA_DIR/.font-choice")")"
     [ "$(cat "$DATA_DIR/.font-applied" 2>/dev/null)" = "$wanted" ] && return 0
     if set_font "$wanted"; then
         printf '%s\n' "$wanted" >"$DATA_DIR/.font-applied"
@@ -919,19 +935,16 @@ while [ $# -gt 0 ]; do
             exit $?
             ;;
         --font)
-            # --font modern | --font classic
-            case "${2:-}" in
-                modern | classic)
-                    printf '%s\n' "$2" >"$DATA_DIR/.font-choice"
-                    rm -f "$DATA_DIR/.font-applied"
-                    apply_font_choice
-                    exit 0
-                    ;;
-                *)
-                    printf 'usage: --font modern|classic\n' >&2
-                    exit 1
-                    ;;
-            esac
+            # --font modern | --font classic | --font "Any Font Name"
+            if [ -z "${2:-}" ]; then
+                printf 'usage: --font modern | classic | "Font Name"\n' >&2
+                exit 1
+            fi
+            printf '%s\n' "$2" >"$DATA_DIR/.font-choice"
+            rm -f "$DATA_DIR/.font-applied"
+            apply_font_choice
+            printf 'Font set to: %s. Open Audition again to see it.\n' "$(font_family "$2")"
+            exit 0
             ;;
         --bridge-setup)
             # Make the stand-in plugins if needed and print how many there are.

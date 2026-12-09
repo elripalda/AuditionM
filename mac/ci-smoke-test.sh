@@ -91,7 +91,11 @@ echo "==> Font switch"
 "$LAUNCH" --font modern
 FONTS="$("$LAUNCH" --wine reg query 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes' /v 'MS Sans Serif' | tr -d '\r')"
 grep 'MS Sans Serif' <<<"$FONTS" | sed 's/^ */    /'
-grep -q 'Helvetica Neue' <<<"$FONTS"
+grep -q 'Lucida Grande' <<<"$FONTS"
+"$LAUNCH" --font "Verdana"
+FONTS="$("$LAUNCH" --wine reg query 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes' /v 'Tahoma' | tr -d '\r')"
+grep 'Tahoma' <<<"$FONTS" | sed 's/^ */    /'
+grep -q 'Verdana' <<<"$FONTS"
 "$LAUNCH" --wine reg query 'HKCU\Control Panel\Desktop' /v FontSmoothing
 "$LAUNCH" --font classic
 if "$LAUNCH" --wine reg query 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes' /v 'MS Sans Serif' >/dev/null 2>&1; then
@@ -125,6 +129,15 @@ echo "--- summary.txt ---"
 cat "${REPORT_ZIP%.zip}.txt"
 echo "-------------------"
 "$LAUNCH" --after-exit 0
+
+echo "==> What macOS calls the running program (for information only)"
+# Starts a small windowed Windows program through the session app and asks
+# macOS what it registered. It should be named after the app, not "wine".
+"$LAUNCH" --wine-main notepad >/dev/null 2>&1 &
+sleep 10
+lsappinfo list 2>/dev/null | grep -i -E 'audition|wine' | cut -c1-160 | sed 's/^/    /' || true
+WINEPREFIX="$PREFIX" "$APP/Contents/Resources/wine/bin/wineserver" -k >/dev/null 2>&1 || true
+sleep 2
 
 echo "==> Second run does not ask to import again"
 "$LAUNCH" --no-launch

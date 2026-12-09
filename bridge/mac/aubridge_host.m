@@ -324,6 +324,58 @@ static NSView *make_plugin_view(AudioUnit unit) {
     return view;
 }
 
+/*
+ * How big does this plugin's interface really want to be? Plugins disagree
+ * about where they say so. Some return a short outer view whose contents
+ * reach well beyond it, which shows up as a window with most of the interface
+ * cut off. So look everywhere and take the largest answer. The numbers go to
+ * the log, because this can only be checked with the real plugin.
+ */
+static NSSize natural_size(NSView *view, const char *when) {
+    NSSize size = view.frame.size;
+    NSSize fitting = view.fittingSize;
+    NSSize intrinsic = view.intrinsicContentSize;
+    NSRect contents = NSZeroRect;
+    for (NSView *child in view.subviews) contents = NSUnionRect(contents, child.frame);
+
+    fprintf(stderr,
+            "plugin window (%s): %s frame %.0fx%.0f bounds %.0fx%.0f fitting %.0fx%.0f intrinsic %.0fx%.0f, "
+            "%lu children spanning %.0fx%.0f, flipped %d\n",
+            when, NSStringFromClass([view class]).UTF8String, size.width, size.height, view.bounds.size.width,
+            view.bounds.size.height, fitting.width, fitting.height, intrinsic.width, intrinsic.height,
+            (unsigned long)view.subviews.count, NSMaxX(contents), NSMaxY(contents), (int)view.isFlipped);
+
+    const CGFloat limit = 10000;
+    if (fitting.width > size.width && fitting.width < limit) size.width = fitting.width;
+    if (fitting.height > size.height && fitting.height < limit) size.height = fitting.height;
+    if (intrinsic.width > size.width && intrinsic.width < limit) size.width = intrinsic.width;
+    if (intrinsic.height > size.height && intrinsic.height < limit) size.height = intrinsic.height;
+    if (NSMaxX(contents) > size.width && NSMaxX(contents) < limit) size.width = NSMaxX(contents);
+    if (NSMaxY(contents) > size.height && NSMaxY(contents) < limit) size.height = NSMaxY(contents);
+    if (size.width < 50 || size.height < 50) size = NSMakeSize(480, 320);
+    return size;
+}
+
+/*
+ * Makes the window fit the plugin's whole interface, keeping the window's
+ * top-left corner where it is and the interface against the top edge.
+ * Main thread only.
+ */
+static void fit_window(NSWindow *window, NSView *view, const char *when) {
+    static BOOL busy;
+    if (busy || !window || !view) return;
+    busy = YES;
+    NSSize size = natural_size(view, when);
+    if (!NSEqualSizes(view.frame.size, size)) [view setFrameSize:size];
+    NSRect old = window.frame;
+    NSRect wanted = [window frameRectForContentRect:NSMakeRect(0, 0, size.width, size.height)];
+    wanted.origin.x = old.origin.x;
+    wanted.origin.y = NSMaxY(old) - wanted.size.height;
+    if (!NSEqualRects(wanted, old)) [window setFrame:wanted display:YES];
+    [view setFrameOrigin:NSMakePoint(0, window.contentView.bounds.size.height - size.height)];
+    busy = NO;
+}
+
 /* Opens (or brings back) the plugin's window. Called from a connection thread. */
 static BOOL show_editor(Conn *c) {
     if (!g_gui || !c->unit) return NO;
@@ -334,30 +386,46 @@ static BOOL show_editor(Conn *c) {
           if (!window) {
               NSView *view = make_plugin_view(c->unit);
               if (!view) return;
-              NSSize wanted = view.frame.size;
-              if (wanted.width < 50 || wanted.height < 50) wanted = NSMakeSize(480, 320);
+              NSSize wanted = natural_size(view, "created");
+              /* Resizable as a last resort, should a plugin's size still be misjudged. */
               window = [[NSWindow alloc]
                   initWithContentRect:NSMakeRect(0, 0, wanted.width, wanted.height)
-                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                               backing:NSBackingStoreBuffered
                                 defer:NO];
               window.releasedWhenClosed = NO;
               window.title = [NSString stringWithUTF8String:c->name[0] ? c->name : "Plugin"] ?: @"Plugin";
               window.level = NSFloatingWindowLevel; /* stays above Audition's own windows */
               window.hidesOnDeactivate = NO;
-              window.contentView = view;
-              /* Some plugins resize their interface after it appears; follow them. */
+              /* The interface sits in a plain container, pinned to its top edge,
+                 so the window never squeezes or stretches it. */
+              NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, wanted.width, wanted.height)];
+              window.contentView = container;
+              view.autoresizingMask = NSViewMinYMargin;
+              [container addSubview:view];
+              [window center];
+              fit_window(window, view, "placed");
+              /* Some plugins resize their interface themselves; follow them. */
               view.postsFrameChangedNotifications = YES;
+              __weak NSWindow *weakWindow = window;
               [[NSNotificationCenter defaultCenter] addObserverForName:NSViewFrameDidChangeNotification
                                                                 object:view
                                                                  queue:nil
                                                             usingBlock:^(NSNotification *note) {
-                                                              NSView *changed = note.object;
-                                                              if (changed.window)
-                                                                  [changed.window setContentSize:changed.frame.size];
+                                                              fit_window(weakWindow, note.object, "plugin resized itself");
                                                             }];
-              [window center];
+              /* Others finish laying themselves out a moment after appearing. */
+              __weak NSView *weakView = view;
+              for (NSNumber *delay in @[@0.3, @1.0, @2.5]) {
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                                 dispatch_get_main_queue(), ^{
+                                   fit_window(weakWindow, weakView, "a moment later");
+                                 });
+              }
               c->window = (__bridge_retained void *)window;
+          } else {
+              fit_window(window, window.contentView.subviews.firstObject, "shown again");
           }
           [NSApp activateIgnoringOtherApps:YES];
           [window makeKeyAndOrderFront:nil];
