@@ -126,12 +126,19 @@ What it does:
   `.txt`) into `open-requests` in the data folder. The shim's thread picks
   requests up and hands over one file at a time, only while the main window
   is enabled and answering: a sound through the command titled "Open..." in
-  the first menu, a `.ses` through "Open Session..." anywhere in the menu
-  bar, with the redirected `GetOpenFileName` answering with that file instead
-  of showing a window; if there is no such command, or the program does not
-  ask for a file within five seconds, the file is sent as `WM_DROPFILES` to
-  the main window or the largest window inside it that takes dropped files.
-  Which of the two Audition needs is not known yet.
+  the first menu (or "Import..." there if it has no Open, as is expected in
+  Audition's multitrack view), a `.ses` through "Open Session..." anywhere in
+  the menu bar, with the redirected `GetOpenFileName` answering with that
+  file instead of showing a window; if there is no such command, or the
+  program does not ask for a file within five seconds, the file is sent as
+  `WM_DROPFILES` to the main window or the largest window inside it that
+  takes dropped files. Which of these Audition needs is not known yet; the
+  command titles are from memory of Audition 1.5's menus, and `menu.log` from
+  a real run will show the real ones.
+- **Menu items without text** (painted by the program, or pictures) are left
+  out of the Mac menus; if one of them is a command of the program, the
+  window keeps its own menu strip from then on, so nothing becomes
+  unreachable.
 
 Source files of the Windows half: `shim.c` (thread, main window, menu bar,
 colours), `menutext.c` (menu to text), `redirect.c` (the jumps),
@@ -259,11 +266,15 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
 
 - `main` is the working branch; larger pieces are built on `feature/...`
   branches and tested with a manual run of the workflow on that branch
-  (`gh workflow run build.yml --ref <branch>`). A tag `vX.Y.Z` makes CI build, test and create
-  a draft release, which only the owner can see and download (signed in to
-  GitHub). Nothing is public yet by the owner's choice: the first public
-  release is to be a deliberate one, published by the owner or on their word.
-  Earlier public test releases and their tags were removed.
+  (`gh workflow run build.yml --ref <branch>`). A build for the owner to try:
+  `gh workflow run build.yml --ref main -f draft=v1.0.0-rc1` builds, tests
+  and makes a draft release of that name, which only the owner can see and
+  download (signed in to GitHub). A draft made this way has no tag in the
+  repository. Do not push tags: a tag is public the moment it is pushed, even
+  though the workflow would also only make a draft from it. Nothing is public
+  yet by the owner's choice: the first public release is to be a deliberate
+  one, published by the owner or on their word. Earlier public test releases
+  and their tags were removed.
 - GitHub allows 5000 API requests an hour per account, and other tools using
   the same account draw on it too. Watch builds sparingly: one request a
   minute, never `gh run watch`. When a call is refused, wait for the reset.

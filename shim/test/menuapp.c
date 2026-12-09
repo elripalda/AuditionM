@@ -17,6 +17,8 @@
  *                     taskbar button, for tests that need a shown window
  *   MENUAPP_LOAD_SHIM path of auditionm.dll to load directly, instead of
  *                     being started through auditionm-start.exe
+ *   MENUAPP_OWNER_DRAWN 1 = one menu command is painted by the program, as
+ *                     some programs do; its window must then keep its menu
  *
  * Like Audition, it takes files dropped on its window.
  */
@@ -105,6 +107,10 @@ static HMENU build_menu(int plugins) {
     AppendMenuA(edit, MF_SEPARATOR, 0, NULL);
     AppendMenuA(edit, MF_STRING, ID_POPUP_RETURNS, "Popup Menu (returns)");
     AppendMenuA(edit, MF_STRING, ID_POPUP_POSTS, "Popup Menu (posts)");
+    if (env_number("MENUAPP_OWNER_DRAWN", 0)) {
+        /* A command the program paints itself: it has no text anyone else could read. */
+        AppendMenuA(edit, MF_OWNERDRAW, 350, (LPCSTR)(UINT_PTR)1);
+    }
 
     for (i = 0; i < plugins; i++) {
         snprintf(name, sizeof(name), "Plugin %04d", i + 1);

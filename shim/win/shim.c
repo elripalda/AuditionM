@@ -234,8 +234,21 @@ static void push_menu(DWORD reply_to) {
         return;
     }
     if (hash != last_hash || !have_pushed) {
-        shim_log("menu bar: %u items, %u bytes", stats.items, (unsigned)bar_text.length);
+        shim_log("menu bar: %u items, %u bytes, %u without text", stats.items, (unsigned)bar_text.length,
+                 stats.without_text);
         dump_menu();
+    }
+    /*
+     * A command the program paints itself, or shows as a picture, has no name
+     * a Mac menu could show. Such items are left out there, so the window
+     * keeps its own menu strip from then on: everything must stay reachable.
+     */
+    if (hide_window_menu && stats.unreadable > 0 && menu != NULL) {
+        hide_window_menu = FALSE;
+        shim_log("%u menu commands have no text to show in the Mac menu bar; the window keeps its own menu strip",
+                 stats.unreadable);
+        SetWindowPos(frame, NULL, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
     }
     last_hash = hash;
     have_pushed = TRUE;

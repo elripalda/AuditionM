@@ -121,6 +121,25 @@ static BOOL read_item(HMENU menu, int index, MENUITEMINFOW *info, WCHAR *raw, in
     return TRUE;
 }
 
+/* Does this menu hold anything but separators and the commands of a window's system menu? */
+static BOOL holds_program_commands(HMENU menu) {
+    int count = GetMenuItemCount(menu), i;
+
+    for (i = 0; i < count; i++) {
+        MENUITEMINFOW info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU;
+        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info) || (info.fType & MFT_SEPARATOR)) {
+            continue;
+        }
+        if (info.hSubMenu != NULL || info.wID < 0xF000 || info.wID > 0xFFFF) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void menu_lines(HMENU menu, int depth, struct shim_text *out, BOOL all_disabled, struct shim_menu_stats *stats) {
     int count = GetMenuItemCount(menu);
     int i;
@@ -159,6 +178,12 @@ static void menu_lines(HMENU menu, int depth, struct shim_text *out, BOOL all_di
         if (title_len == 0 && !(flags & SHIM_ITEM_SEPARATOR)) {
             flags |= SHIM_ITEM_NO_TEXT;
             stats->without_text++;
+            /* What Windows adds to a menu bar for a maximized inner window (its icon with the
+               system menu, its three buttons) does not count: nothing of the program's is in it. */
+            if (info.hSubMenu != NULL ? holds_program_commands(info.hSubMenu)
+                                      : !(info.wID >= 0xF000 && info.wID <= 0xFFFF)) {
+                stats->unreadable++;
+            }
         }
         if (info.hSubMenu == NULL && info.wID >= 0xF000 && info.wID <= 0xFFFF && !(flags & SHIM_ITEM_SEPARATOR)) {
             stats->system_commands++; /* Restore, Move, Size, Close and the like */

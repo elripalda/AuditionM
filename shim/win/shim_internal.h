@@ -21,6 +21,7 @@ struct shim_menu_stats {
     unsigned items;
     unsigned without_text;    /* items the program draws itself or shows as a picture */
     unsigned system_commands; /* items that belong to a window's system menu */
+    unsigned unreadable;      /* commands among those without text: a Mac menu could not name them */
 };
 
 BOOL shim_text_room(struct shim_text *text, size_t extra);

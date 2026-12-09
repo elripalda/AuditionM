@@ -14,9 +14,10 @@
  *     what it would be sent for a file dropped there.
  *
  * A session file (.ses) goes to an "Open Session..." command if the menu bar
- * has one, a sound to "Open..." in the first menu. Whatever has no command is
- * dropped. One file at a time, and only while the main window is not busy
- * with a dialog or with loading.
+ * has one, a sound to "Open..." in the first menu, or to "Import..." there
+ * when the first menu has no Open. Whatever has no command is dropped. One
+ * file at a time, and only while the main window is not busy with a dialog or
+ * with loading.
  *
  * A request file holds Windows paths, one per line, in UTF-8. Its name ends
  * in .txt; the writer makes it under another name and renames it, so a
@@ -243,6 +244,7 @@ static void hand_over(HWND main_window, WCHAR *path) {
     HMENU bar = GetMenu(main_window);
     BOOL session = ends_with(path, L".ses");
     const char *kind = session ? "a session" : "a sound";
+    const char *verb = session ? "Open Session" : "Open";
     UINT command = 0;
     HWND target;
 
@@ -253,13 +255,22 @@ static void hand_over(HWND main_window, WCHAR *path) {
     last_handed = GetTickCount();
 
     if (open_file_answers() && bar != NULL) {
-        command = session ? shim_command_titled(bar, L"Open Session...") : shim_command_titled(GetSubMenu(bar, 0), L"Open...");
+        HMENU first = GetSubMenu(bar, 0);
+        if (session) {
+            command = shim_command_titled(bar, L"Open Session...");
+        } else {
+            command = shim_command_titled(first, L"Open...");
+            if (command == 0) {
+                /* Audition's view of many tracks has no Open for a sound; Import puts it in the list of files. */
+                command = shim_command_titled(first, L"Import...");
+                verb = "Import";
+            }
+        }
     }
     if (command != 0) {
         open_file_hand_next(path);
         if (open_file_hand_pending() && PostMessageW(main_window, WM_COMMAND, MAKEWPARAM(command, 0), 0)) {
-            shim_log("a file from outside (%s): choosing the program's own %s command for it", kind,
-                     session ? "Open Session" : "Open");
+            shim_log("a file from outside (%s): choosing the program's own %s command for it", kind, verb);
             flying = path;
             flying_since = GetTickCount();
             return;
@@ -271,8 +282,8 @@ static void hand_over(HWND main_window, WCHAR *path) {
         shim_log("a file from outside (%s): handed to the program as a file dropped on its %s", kind,
                  target == main_window ? "main window" : "inner window");
     } else {
-        shim_log("a file from outside (%s) could not be handed over: no %s command was found, and no window takes dropped files",
-                 kind, session ? "Open Session" : "Open");
+        shim_log("a file from outside (%s) could not be handed over: no command for it was found, and no window takes dropped files",
+                 kind);
     }
     release(path);
 }
@@ -323,9 +334,11 @@ void arrivals_tick(HWND main_window, DWORD attached_at) {
         if (waiting_count == 0) {
             return;
         }
+        now = GetTickCount(); /* reading took time; what was just read must not look older than now */
     }
     if (!ready_for_a_file(main_window, attached_at, now)) {
-        if (now - waiting_since[0] > GIVE_UP_MS) {
+        /* Compared as a signed span: a time taken a moment after `now` is zero waiting, not forever. */
+        if ((LONG)(now - waiting_since[0]) > GIVE_UP_MS) {
             shim_log("%d file(s) from outside waited too long for the program to be free and were not opened", waiting_count);
             while (waiting_count > 0) {
                 release(waiting[--waiting_count]);

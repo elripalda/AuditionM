@@ -14,6 +14,10 @@ on:
         description: "Which tests to run: all, or shim for only the in-app shim test (quicker while working on it)."
         default: all
         type: string
+      draft:
+        description: "Name for a private draft release of this build, such as v1.0.0-rc1. Only the owner sees a draft, and no tag is made until it is published. Empty: no release."
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -33,9 +37,22 @@ jobs:
           fi
 
       - name: Set version
+        env:
+          DRAFT_NAME: ${{ github.event.inputs.draft }}
         run: |
+          RELEASE=""
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            RELEASE="$GITHUB_REF_NAME"
+          elif [ -n "$DRAFT_NAME" ]; then
+            if [[ ! "$DRAFT_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+              echo "::error::A draft's name looks like v1.0.0 or v1.0.0-rc1."
+              exit 1
+            fi
+            RELEASE="$DRAFT_NAME"
+          fi
+          if [ -n "$RELEASE" ]; then
+            echo "VERSION=${RELEASE#v}" >> "$GITHUB_ENV"
+            echo "RELEASE_NAME=$RELEASE" >> "$GITHUB_ENV"
             # A release without the layered icon is not a release.
             echo "REQUIRE_LAYERED_ICON=1" >> "$GITHUB_ENV"
           else
@@ -83,12 +100,20 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+      # Always a draft: only the owner sees it, and a draft made from a manual
+      # run has no tag in the repository until the owner publishes it.
+      - name: Draft release
+        if: ${{ env.RELEASE_NAME != '' && github.event.inputs.tests != 'shim' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.zip \
+          # A newer build of the same name takes the place of an earlier
+          # draft. A published release is never touched.
+          if [ "$(gh release view "$RELEASE_NAME" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "$RELEASE_NAME" --yes
+          fi
+          gh release create "$RELEASE_NAME" dist/*.zip \
             --draft \
-            --title "AuditionM $GITHUB_REF_NAME" \
+            --target "$GITHUB_SHA" \
+            --title "AuditionM $RELEASE_NAME" \
             --notes "Draft build, visible only to the project's owner until published. Contains no Adobe software: it sets itself up from your own Audition15-Transfer.zip. See the README for install steps."

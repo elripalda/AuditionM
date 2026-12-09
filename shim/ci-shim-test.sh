@@ -79,6 +79,16 @@ test -f "$PREFIX/system.reg"
 "$LAUNCH" --wine reg add 'HKCU\Software\Wine\Mac Driver' /v RightCommandIsCtrl /d Y /f >/dev/null
 WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 
+echo "==> Keep the app in the Dock, as its user will (for the pictures)"
+# So the screenshots show what the Dock does with a kept app while it runs:
+# one tile, or the kept one and a second for the running program.
+APP_FULL="$(cd "$APP" && pwd -P)"
+if defaults write com.apple.dock persistent-apps -array-add \
+    "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>$APP_FULL</string><key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>" 2>/dev/null; then
+    killall Dock 2>/dev/null || true
+    sleep 4
+fi
+
 echo "==> Start the stand-in program with the shim"
 : >"$T/app.log"
 MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
@@ -226,7 +236,7 @@ WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 SPACED="$T/Program Files (x86)/Stand In 1.5"
 mkdir -p "$SPACED"
 cp "$T/menuapp.exe" "$SPACED/menuapp.exe"
-MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
+MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=300 MENUAPP_PLUGINS=1200 \
     AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" AUDITIONM_TEST_POPUP_REPLY_FILE="$T/popup-reply.txt" \
     AUDITIONM_REFRESH_EFFECTS=1 \
     "$LAUNCH" --shim-run "$(to_z "$SPACED/menuapp.exe")" "$(to_z "$T/a file to open.wav")" >"$T/run.log" 2>&1 &
@@ -344,5 +354,29 @@ ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1'
 wait_for '^EXIT' "$T/app.log" 15
 wait "$RUN_PID" || true
 
-WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
+echo "==> For information: the running program counted as the app itself (one Dock tile?)"
+# Being tried, see name_session in the launcher. Nothing here can fail the
+# test; the picture and the lines below are for a person to judge.
+trap - ERR
+set +e
+WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1
+: >"$T/app.log"
+AUDITIONM_IDENTITY=app MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=60 MENUAPP_PLUGINS=20 \
+    "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run3.log" 2>&1 &
+RUN3_PID=$!
+if wait_for '^LAYOUT' "$T/app.log" 60; then
+    ui 'set frontmost to true' >/dev/null 2>&1
+    sleep 3
+    screencapture -x "$SHOTS/8-as-the-app-itself.png"
+    echo "    menu bar: $(ui 'get name of every menu bar item of menu bar 1' 2>&1 | cut -c1-120)"
+    lsappinfo list 2>/dev/null | grep -A3 '"AuditionM"' | grep -E 'ASN|bundle path' | cut -c1-170 | sed 's/^/    /'
+    ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null 2>&1
+    wait_for '^EXIT' "$T/app.log" 15 || echo "    (it did not quit from the menu)"
+else
+    echo "    the program did not come up this way"
+    tail -n 5 "$T/run3.log" | cut -c1-200 | sed 's/^/    /'
+fi
+WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1
+wait "$RUN3_PID" 2>/dev/null
+
 echo "In-app shim test passed."

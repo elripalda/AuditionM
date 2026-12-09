@@ -257,7 +257,15 @@ static BOOL isMine(NSMenuItem *item) {
         node.title = fields[4];
         node.shortcut = fields[5];
         node.children = [NSMutableArray array];
-        [levels[(NSUInteger)depth] addObject:node];
+        /*
+         * An item the program paints itself, or shows as a picture, has no
+         * text; a blank Mac menu item would help nobody. It is left out,
+         * with whatever is inside it, and the Windows half keeps the
+         * window's own menu strip when that hides a command.
+         */
+        if ((node.flags & SHIM_ITEM_NO_TEXT) == 0 || (node.flags & SHIM_ITEM_SEPARATOR) != 0) {
+            [levels[(NSUInteger)depth] addObject:node];
+        }
         /* What follows one level deeper belongs to this item. */
         [levels removeObjectsInRange:NSMakeRange((NSUInteger)depth + 1, levels.count - (NSUInteger)depth - 1)];
         [levels addObject:node.children];
@@ -754,7 +762,8 @@ static BOOL isMine(NSMenuItem *item) {
     const char *version = getenv("AUDITIONM_VERSION");
     NSString *credits = @"Runs your own copy of Adobe Audition 1.5 on a Mac.\n"
                         @"Not affiliated with Adobe. Contains no Adobe software.\n\n"
-                        @"Windows compatibility by the Wine project (LGPL).";
+                        @"Windows compatibility by the Wine project, used under the GNU LGPL. "
+                        @"Its source code is at winehq.org.";
     NSDictionary *attributes = @{
         NSFontAttributeName : [NSFont systemFontOfSize:11],
         NSForegroundColorAttributeName : [NSColor labelColor]

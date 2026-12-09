@@ -20,13 +20,23 @@ WINESERVER="$WINE_HOME/bin/wineserver"
 SESSION_EXE="$RES/$APP_NAME.app/Contents/MacOS/$APP_NAME"
 WINE_MAIN="$SESSION_EXE"
 [ -x "$WINE_MAIN" ] || WINE_MAIN="$WINE"
+# This app's own executable (the native part that started this script).
+APP_EXE="$(dirname "$RES")/MacOS/Audition15"
 
 # Wine starts itself again from its own folder, so on its own macOS would name
 # the running program "wine". CFProcessPath tells macOS's CoreFoundation which
 # file to treat as the program, and so which app bundle it belongs to. Set
 # only for Wine itself, right before it starts.
 name_session() {
-    [ -x "$SESSION_EXE" ] && export CFProcessPath="$SESSION_EXE"
+    local identity="$SESSION_EXE"
+    # Being tried: the running Audition counted as this app itself instead of
+    # as the small app inside it, so that an app kept in the Dock shows one
+    # tile while it runs, not two. Switched on by AUDITIONM_IDENTITY=app or an
+    # empty file ".one-dock-tile" in the data folder.
+    if [ "${AUDITIONM_IDENTITY:-}" = "app" ] || [ -f "$DATA_DIR/.one-dock-tile" ]; then
+        [ -x "$APP_EXE" ] && identity="$APP_EXE"
+    fi
+    [ -x "$identity" ] && export CFProcessPath="$identity"
     return 0
 }
 
@@ -1038,9 +1048,11 @@ prepare_shim() {
         export AUDITIONM_CLASSIC_POPUPS=1
     fi
     # Files opened from Finder while Audition runs arrive as requests in this
-    # folder. Whatever lies there now was meant for an earlier run.
+    # folder. One made in the last two minutes may be for this start (a sound
+    # double-clicked while the splash was up); older ones were meant for an
+    # earlier run. The shim keeps to the same two minutes.
     mkdir -p "$OPEN_REQUESTS"
-    rm -f "$OPEN_REQUESTS"/*.txt "$OPEN_REQUESTS"/*.tmp 2>/dev/null
+    find "$OPEN_REQUESTS" -type f -mmin +2 -delete 2>/dev/null
     export AUDITIONM_OPEN_REQUESTS="$(to_z "$OPEN_REQUESTS")"
     return 0
 }
