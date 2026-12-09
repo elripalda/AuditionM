@@ -31,6 +31,8 @@ NSTextField *AMCapsLabel(NSString *text, CGFloat size, NSColor *color);
 CGFloat AMLabelHeight(NSTextField *label, CGFloat width);
 /* The segmented level meter that runs along the bottom edge. */
 void AMDrawMeter(NSRect rect);
+/* A soft dark shadow, so pictures and text stay clear over the waveform. */
+void AMAddShadow(NSView *view, CGFloat drop, CGFloat blur, CGFloat alpha);
 
 @interface AMFlippedView : NSView
 @end
@@ -39,6 +41,8 @@ void AMDrawMeter(NSRect rect);
 @interface AMBackdropView : AMFlippedView
 @property (nonatomic) CGFloat waveOpacity;
 @property (nonatomic) BOOL showsMeter;
+/* The same picture out of focus: what a glass panel shows of it. */
+- (nullable NSImage *)frostedImage;
 @end
 
 /* Just the level meter, for where it has to sit above other pictures. */
@@ -53,10 +57,13 @@ void AMDrawMeter(NSRect rect);
 @property (nonatomic) BOOL dashed;
 @end
 
-/* Dark glass card. Put content in .content. */
+/*
+ * Dark glass card: the backdrop behind it out of focus, a dark tint, a
+ * hairline edge. Put content in .content.
+ */
 @interface AMGlassView : AMFlippedView
 @property (nonatomic, readonly) AMFlippedView *content;
-- (instancetype)initWithFrame:(NSRect)frame radius:(CGFloat)radius;
+- (instancetype)initWithFrame:(NSRect)frame radius:(CGFloat)radius backdrop:(nullable AMBackdropView *)backdrop;
 @end
 
 typedef NS_ENUM(NSInteger, AMButtonStyle) {
@@ -67,6 +74,8 @@ typedef NS_ENUM(NSInteger, AMButtonStyle) {
 
 @interface AMButton : NSButton
 @property (nonatomic) AMButtonStyle style;
+/* A row that Return chooses gets a mint edge. */
+@property (nonatomic) BOOL emphasized;
 + (instancetype)buttonWithTitle:(NSString *)title
                           style:(AMButtonStyle)style
                          target:(nullable id)target

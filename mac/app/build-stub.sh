@@ -24,7 +24,7 @@ if [ "$failed" != "0" ]; then
 fi
 
 cc "${FLAGS[@]}" -arch arm64 -arch x86_64 \
-    -framework Cocoa -framework QuartzCore -framework CoreGraphics \
+    -framework Cocoa -framework QuartzCore -framework CoreGraphics -framework CoreImage \
     -framework AVFoundation -framework CoreAudio \
     -o "$APP/Contents/MacOS/Audition15" "$HERE"/*.m
 

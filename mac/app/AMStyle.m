@@ -2,6 +2,7 @@
  * Colours, type and the small drawn pieces every window shares.
  */
 #import "AM.h"
+#import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
 
 #pragma mark - Colours, pictures, type
@@ -112,6 +113,50 @@ void AMDrawMeter(NSRect rect) {
     }
 }
 
+void AMAddShadow(NSView *view, CGFloat drop, CGFloat blur, CGFloat alpha) {
+    NSShadow *shadow = [[NSShadow alloc] init];
+    shadow.shadowColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:alpha];
+    shadow.shadowOffset = NSMakeSize(0.0, -drop);
+    shadow.shadowBlurRadius = blur;
+    view.wantsLayer = YES;
+    view.shadow = shadow;
+}
+
+/* Where a picture goes to fill a box while keeping its shape (CSS "cover"). */
+static NSRect AMCoverRect(NSSize picture, NSRect box) {
+    CGFloat scale = MAX(NSWidth(box) / picture.width, NSHeight(box) / picture.height);
+    NSSize size = NSMakeSize(picture.width * scale, picture.height * scale);
+    return NSMakeRect(NSMidX(box) - size.width / 2.0, NSMidY(box) - size.height / 2.0, size.width, size.height);
+}
+
+/* Out of focus and a little richer in colour, as through frosted glass. */
+static NSImage *AMFrosted(NSImage *image, CGFloat radius, CGFloat saturation) {
+    NSRect rect = NSMakeRect(0.0, 0.0, image.size.width, image.size.height);
+    CGImageRef source = [image CGImageForProposedRect:&rect context:nil hints:nil];
+    if (source == NULL) {
+        return image;
+    }
+    CIImage *input = [CIImage imageWithCGImage:source];
+    CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+    [blur setValue:[input imageByClampingToExtent] forKey:kCIInputImageKey];
+    [blur setValue:@(radius) forKey:kCIInputRadiusKey];
+    CIFilter *colour = [CIFilter filterWithName:@"CIColorControls"];
+    [colour setValue:blur.outputImage forKey:kCIInputImageKey];
+    [colour setValue:@(saturation) forKey:kCIInputSaturationKey];
+    CIImage *output = colour.outputImage;
+    if (output == nil) {
+        return image;
+    }
+    CIContext *context = [CIContext contextWithOptions:nil];
+    CGImageRef result = [context createCGImage:output fromRect:input.extent];
+    if (result == NULL) {
+        return image;
+    }
+    NSImage *frosted = [[NSImage alloc] initWithCGImage:result size:image.size];
+    CGImageRelease(result);
+    return frosted;
+}
+
 #pragma mark - Plain views
 
 @implementation AMFlippedView
@@ -122,7 +167,11 @@ void AMDrawMeter(NSRect rect) {
 
 @end
 
-@implementation AMBackdropView
+@implementation AMBackdropView {
+    NSImage *_frosted;
+    NSSize _frostedSize;
+    CGFloat _frostedOpacity;
+}
 
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -130,6 +179,35 @@ void AMDrawMeter(NSRect rect) {
         _showsMeter = YES;
     }
     return self;
+}
+
+- (NSImage *)frostedImage {
+    NSSize size = self.bounds.size;
+    if (size.width < 1.0 || size.height < 1.0) {
+        return nil;
+    }
+    if (_frosted != nil && NSEqualSizes(size, _frostedSize) && _frostedOpacity == self.waveOpacity) {
+        return _frosted;
+    }
+    CGFloat opacity = self.waveOpacity;
+    NSImage *plain = [NSImage imageWithSize:size
+                                    flipped:NO
+                             drawingHandler:^BOOL(NSRect rect) {
+                               [AMGround() setFill];
+                               NSRectFill(rect);
+                               NSImage *wave = AMImage(@"wave");
+                               if (wave != nil && wave.size.width > 0.0 && wave.size.height > 0.0) {
+                                   [wave drawInRect:AMCoverRect(wave.size, rect)
+                                           fromRect:NSZeroRect
+                                          operation:NSCompositingOperationSourceOver
+                                           fraction:opacity];
+                               }
+                               return YES;
+                             }];
+    _frosted = AMFrosted(plain, 26.0, 1.6);
+    _frostedSize = size;
+    _frostedOpacity = opacity;
+    return _frosted;
 }
 
 - (BOOL)isOpaque {
@@ -149,12 +227,7 @@ void AMDrawMeter(NSRect rect) {
 
     NSImage *wave = AMImage(@"wave");
     if (wave != nil && self.waveOpacity > 0.0 && wave.size.width > 0.0 && wave.size.height > 0.0) {
-        /* Fill the view, keeping the picture's shape (like CSS "cover"). */
-        CGFloat scale = MAX(NSWidth(bounds) / wave.size.width, NSHeight(bounds) / wave.size.height);
-        NSSize size = NSMakeSize(wave.size.width * scale, wave.size.height * scale);
-        NSRect target = NSMakeRect(NSMidX(bounds) - size.width / 2.0, NSMidY(bounds) - size.height / 2.0,
-                                   size.width, size.height);
-        [wave drawInRect:target
+        [wave drawInRect:AMCoverRect(wave.size, bounds)
                 fromRect:NSZeroRect
                operation:NSCompositingOperationSourceOver
                 fraction:self.waveOpacity
@@ -218,27 +291,46 @@ void AMDrawMeter(NSRect rect) {
 
 #pragma mark - Glass card
 
-/* The tint and hairline that sit over the blurred backdrop. */
-@interface AMGlassTint : AMFlippedView
+/* Draws the glass: backdrop out of focus, tint, hairline, a lighter top edge. */
+@interface AMGlassFace : AMFlippedView
 @property (nonatomic) CGFloat radius;
+@property (nonatomic, weak) AMBackdropView *backdrop;
 @end
 
-@implementation AMGlassTint
+@implementation AMGlassFace
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSRect shape = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSRect bounds = self.bounds;
+    NSRect shape = NSInsetRect(bounds, 0.5, 0.5);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:shape xRadius:self.radius yRadius:self.radius];
-    [AMColor(0x06100c, 0.55) setFill];
+
+    AMBackdropView *backdrop = self.backdrop;
+    NSImage *frosted = [backdrop frostedImage];
+    if (frosted != nil) {
+        /* The part of the backdrop this card covers. The picture's rows run upwards. */
+        NSRect covered = [self convertRect:bounds toView:backdrop];
+        NSRect part = NSMakeRect(NSMinX(covered), NSHeight(backdrop.bounds) - NSMaxY(covered), NSWidth(covered),
+                                 NSHeight(covered));
+        [NSGraphicsContext saveGraphicsState];
+        [path addClip];
+        [frosted drawInRect:bounds
+                   fromRect:part
+                  operation:NSCompositingOperationSourceOver
+                   fraction:1.0
+             respectFlipped:YES
+                      hints:nil];
+        [NSGraphicsContext restoreGraphicsState];
+    }
+    [AMColor(0x06100c, (frosted != nil) ? 0.6 : 0.88) setFill];
     [path fill];
     path.lineWidth = 1.0;
     [AMWhite(0.2) setStroke];
     [path stroke];
 
-    /* A lighter line along the top edge, as glass catches the light. */
     NSBezierPath *shine = [NSBezierPath bezierPath];
     [shine moveToPoint:NSMakePoint(self.radius, 1.5)];
-    [shine lineToPoint:NSMakePoint(NSWidth(self.bounds) - self.radius, 1.5)];
+    [shine lineToPoint:NSMakePoint(NSWidth(bounds) - self.radius, 1.5)];
     shine.lineWidth = 1.0;
     [AMWhite(0.16) setStroke];
     [shine stroke];
@@ -246,39 +338,20 @@ void AMDrawMeter(NSRect rect) {
 
 @end
 
-@implementation AMGlassView
-
-+ (NSImage *)maskWithRadius:(CGFloat)radius {
-    CGFloat edge = radius * 2.0 + 1.0;
-    NSImage *mask = [NSImage imageWithSize:NSMakeSize(edge, edge)
-                                   flipped:NO
-                            drawingHandler:^BOOL(NSRect rect) {
-                              [[NSColor blackColor] setFill];
-                              [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
-                              return YES;
-                            }];
-    mask.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
-    mask.resizingMode = NSImageResizingModeStretch;
-    return mask;
+@implementation AMGlassView {
+    AMGlassFace *_face;
 }
 
-- (instancetype)initWithFrame:(NSRect)frame radius:(CGFloat)radius {
+- (instancetype)initWithFrame:(NSRect)frame radius:(CGFloat)radius backdrop:(AMBackdropView *)backdrop {
     if ((self = [super initWithFrame:frame])) {
         NSRect bounds = NSMakeRect(0.0, 0.0, NSWidth(frame), NSHeight(frame));
         NSAutoresizingMaskOptions fill = NSViewWidthSizable | NSViewHeightSizable;
 
-        NSVisualEffectView *blur = [[NSVisualEffectView alloc] initWithFrame:bounds];
-        blur.material = NSVisualEffectMaterialHUDWindow;
-        blur.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-        blur.state = NSVisualEffectStateActive;
-        blur.maskImage = [AMGlassView maskWithRadius:radius];
-        blur.autoresizingMask = fill;
-        [self addSubview:blur];
-
-        AMGlassTint *tint = [[AMGlassTint alloc] initWithFrame:bounds];
-        tint.radius = radius;
-        tint.autoresizingMask = fill;
-        [self addSubview:tint];
+        _face = [[AMGlassFace alloc] initWithFrame:bounds];
+        _face.radius = radius;
+        _face.backdrop = backdrop;
+        _face.autoresizingMask = fill;
+        [self addSubview:_face];
 
         _content = [[AMFlippedView alloc] initWithFrame:bounds];
         _content.autoresizingMask = fill;
@@ -288,7 +361,13 @@ void AMDrawMeter(NSRect rect) {
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
-    return [self initWithFrame:frame radius:24.0];
+    return [self initWithFrame:frame radius:24.0 backdrop:nil];
+}
+
+/* Moving the card changes which part of the backdrop shows through it. */
+- (void)setFrame:(NSRect)frame {
+    [super setFrame:frame];
+    _face.needsDisplay = YES;
 }
 
 @end
@@ -369,7 +448,7 @@ void AMDrawMeter(NSRect rect) {
         case AMButtonStyleRow:
             [AMWhite(pressed ? 0.16 : 0.06) setFill];
             [path fill];
-            [AMWhite(0.16) setStroke];
+            [(self.emphasized ? [AMMint() colorWithAlphaComponent:0.7] : AMWhite(0.16)) setStroke];
             [path stroke];
             break;
     }

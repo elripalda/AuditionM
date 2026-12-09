@@ -151,6 +151,7 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
 
 @implementation AMSetupController {
     AMFlippedView *_root;
+    AMBackdropView *_backdrop;
     AMFlippedView *_form;
     AMFlippedView *_steps;
 
@@ -211,8 +212,8 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
         [_window setFrame:rect display:NO];
         _root.frame = rect;
 
-        AMBackdropView *backdrop = [[AMBackdropView alloc] initWithFrame:rect];
-        [_root addSubview:backdrop];
+        _backdrop = [[AMBackdropView alloc] initWithFrame:rect];
+        [_root addSubview:_backdrop];
 
         [self buildForm];
         [self buildSteps];
@@ -235,19 +236,24 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
     CGFloat top = kTitleBar + (kHeight - kTitleBar - kBottomPad - blockHeight) / 2.0;
     NSImageView *speaker = AMPicture(@"speaker", NSMakeRect(columnX + (columnWidth - 300.0) / 2.0, top, 300.0, 300.0));
     [speaker setAccessibilityLabel:@"AuditionM"];
+    AMAddShadow(speaker, 14.0, 24.0, 0.6);
     [_form addSubview:speaker];
     NSImageView *wordmark = AMPicture(
         @"wordmark-white", NSMakeRect(columnX + (columnWidth - 263.0) / 2.0, top + 300.0 + 12.0, 263.0, 46.0));
     [wordmark setAccessibilityLabel:@"AuditionM"];
+    AMAddShadow(wordmark, 2.0, 12.0, 0.85);
     [_form addSubview:wordmark];
     NSTextField *tagline = AMLabel(@"Your Audition 1.5, at home on Apple silicon", AMFont(14.0, NSFontWeightRegular),
-                                   AMWhite(0.86));
+                                   AMWhite(0.9));
+    AMAddShadow(tagline, 1.0, 8.0, 0.95);
     tagline.alignment = NSTextAlignmentCenter;
     tagline.frame = NSMakeRect(columnX, top + 300.0 + 12.0 + 46.0 + 14.0, columnWidth, 20.0);
     [_form addSubview:tagline];
 
     /* Right: the card. */
-    _card = [[AMGlassView alloc] initWithFrame:NSMakeRect(kCardX, 120.0, kCardWidth, 440.0) radius:30.0];
+    _card = [[AMGlassView alloc] initWithFrame:NSMakeRect(kCardX, 120.0, kCardWidth, 440.0)
+                                        radius:30.0
+                                      backdrop:_backdrop];
     [_form addSubview:_card];
     AMFlippedView *content = _card.content;
     CGFloat inner = kCardWidth - kCardPad * 2.0;
@@ -486,16 +492,19 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
 
     NSImageView *speaker = AMPicture(@"speaker", NSMakeRect((kWidth - 190.0) / 2.0, y, 190.0, 190.0));
     [speaker setAccessibilityLabel:@"AuditionM"];
+    AMAddShadow(speaker, 10.0, 18.0, 0.6);
     [_steps addSubview:speaker];
     y += 190.0 + 18.0;
 
     NSImageView *heading = AMPicture(@"settingup-white", NSMakeRect((kWidth - 350.5) / 2.0, y, 350.5, 44.0));
     [heading setAccessibilityLabel:@"Setting up AuditionM"];
+    AMAddShadow(heading, 2.0, 12.0, 0.85);
     [_steps addSubview:heading];
     y += 44.0 + 18.0;
 
     AMGlassView *card = [[AMGlassView alloc] initWithFrame:NSMakeRect((kWidth - cardWidth) / 2.0, y, cardWidth, cardHeight)
-                                                    radius:28.0];
+                                                    radius:28.0
+                                                  backdrop:_backdrop];
     [_steps addSubview:card];
     AMFlippedView *content = card.content;
     CGFloat inner = cardWidth - 56.0;
@@ -537,7 +546,8 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
     y += cardHeight + 18.0;
 
     NSTextField *note = AMLabel(@"This happens once. You can keep using your Mac.", AMFont(13.0, NSFontWeightRegular),
-                                AMWhite(0.86));
+                                AMWhite(0.9));
+    AMAddShadow(note, 1.0, 8.0, 0.95);
     note.alignment = NSTextAlignmentCenter;
     note.frame = NSMakeRect(0.0, y, kWidth, 18.0);
     [_steps addSubview:note];
@@ -684,8 +694,14 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
         [self endSteps];
     }
     if (error.length > 0) {
-        _state = (_path != nil) ? AMPackageBad : AMPackageNone;
         _error = [error copy];
+        if (_path != nil) {
+            /* The copy that was chosen turned out not to be usable. */
+            _state = AMPackageBad;
+            [_drop showFile:_path.lastPathComponent note:@"Could not be used" good:NO];
+        } else {
+            _state = AMPackageNone;
+        }
     }
     [self layoutForm];
     [self show];

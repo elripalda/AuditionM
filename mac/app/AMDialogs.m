@@ -3,6 +3,7 @@
  * maintenance list and the small "working" panel.
  */
 #import "AM.h"
+#import <QuartzCore/QuartzCore.h>
 
 #include <math.h>
 
@@ -53,6 +54,9 @@ static void AMSplitMessage(NSString *message, NSString **headline, NSString **de
 - (NSView *)openPanelWithSize:(NSSize)size {
     self.panel = [AMPanelWindow panelWithSize:size radius:22.0];
     NSView *root = self.panel.contentView;
+    /* A hairline, so the panel keeps its edge over another dark window. */
+    root.layer.borderWidth = 1.0;
+    root.layer.borderColor = AMWhite(0.16).CGColor;
     AMBackdropView *backdrop = [[AMBackdropView alloc] initWithFrame:NSMakeRect(0.0, 0.0, size.width, size.height)];
     backdrop.waveOpacity = 0.14;
     [root addSubview:backdrop];
@@ -299,6 +303,7 @@ static void AMSplitMessage(NSString *message, NSString **headline, NSString **de
                                            target:dialog
                                            action:@selector(buttonClicked:)];
         row.frame = NSMakeRect(pad, y, inner, rowHeight);
+        row.emphasized = (index == 0);
         if (index == 0) {
             row.keyEquivalent = @"\r";
         }
@@ -364,6 +369,8 @@ static NSTimer *gProgressTimer;
     CGFloat height = 142.0;
     gProgressPanel = [AMPanelWindow panelWithSize:NSMakeSize(width, height) radius:22.0];
     NSView *root = gProgressPanel.contentView;
+    root.layer.borderWidth = 1.0;
+    root.layer.borderColor = AMWhite(0.16).CGColor;
     AMBackdropView *backdrop = [[AMBackdropView alloc] initWithFrame:NSMakeRect(0.0, 0.0, width, height)];
     backdrop.waveOpacity = 0.14;
     [root addSubview:backdrop];

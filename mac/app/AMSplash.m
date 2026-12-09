@@ -39,6 +39,7 @@ static NSString *const kStarting = @"Starting Audition";
 
         NSImageView *speaker = AMPicture(@"speaker", NSMakeRect(width - 24.0 - 350.0, -24.0, 350.0, 350.0));
         [speaker setAccessibilityLabel:@"AuditionM"];
+        AMAddShadow(speaker, 14.0, 22.0, 0.65);
         [art addSubview:speaker];
 
         AMMeterView *meter = [[AMMeterView alloc] initWithFrame:NSMakeRect(0.0, artHeight - 8.0, width, 8.0)];
