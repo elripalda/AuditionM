@@ -112,8 +112,13 @@ OUTPUT="$("$LAUNCH" --wine 'C:\windows\syswow64\cmd.exe' /c echo WOW64_OK | tr -
 echo "    $OUTPUT"
 [ "$OUTPUT" = "WOW64_OK" ]
 
-echo "==> The loader copy beside the app's executable works as well"
-test -x "$APP/Contents/MacOS/wine"
+echo "==> The session app's loader works as well"
+SESSION_LOADER=""
+for candidate in "$APP"/Contents/Resources/*.app/Contents/MacOS/wine; do
+    SESSION_LOADER="$candidate"
+done
+echo "    ${SESSION_LOADER#"$APP"/}"
+test -x "$SESSION_LOADER"
 OUTPUT="$("$LAUNCH" --wine-main 'C:\windows\syswow64\cmd.exe' /c echo MAIN_LOADER_OK | tr -d '\r')"
 echo "    $OUTPUT"
 [ "$OUTPUT" = "MAIN_LOADER_OK" ]
