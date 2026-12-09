@@ -211,7 +211,6 @@ full() {
     grep -q 'starting Audition.exe' "$T/logs/launcher.log"
     test -f "$T/data/prefix/drive_c/Program Files (x86)/Adobe/Audition 1.5/Audition.exe"
     test -f "$T/data/prefix/system.reg"
-    # Thin the pictures out: keep every third one once there are many.
     local count
     count="$(ls "$OUT"/full-*.jpg 2>/dev/null | wc -l | tr -d ' ')"
     echo "    pictures taken: $count"
