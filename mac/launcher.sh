@@ -1,5 +1,5 @@
 #!/bin/bash
-# AuditionM1.5 - launcher
+# AuditionM - launcher
 #
 # Runs your own copy of Adobe Audition 1.5 with the Wine build inside this app.
 # The app contains no Adobe software. Your copy is imported once from the
@@ -8,7 +8,7 @@
 # Written for the bash 3.2 that ships with macOS, using only tools present on
 # a stock Mac (no Xcode, no Homebrew, no Python).
 
-APP_NAME="AuditionM1.5"
+APP_NAME="AuditionM"
 WRAPPER_VERSION="@VERSION@"
 
 RES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -17,8 +17,18 @@ WINE="$WINE_HOME/bin/wine"
 WINESERVER="$WINE_HOME/bin/wineserver"
 # A copy of the Wine loader that sits beside the app's own executable, so
 # macOS treats the running Audition as this app (Dock name and icon).
-WINE_MAIN="$RES/$APP_NAME.app/Contents/MacOS/wine"
+SESSION_EXE="$RES/$APP_NAME.app/Contents/MacOS/$APP_NAME"
+WINE_MAIN="$SESSION_EXE"
 [ -x "$WINE_MAIN" ] || WINE_MAIN="$WINE"
+
+# Wine starts itself again from its own folder, so on its own macOS would name
+# the running program "wine". CFProcessPath tells macOS's CoreFoundation which
+# file to treat as the program, and so which app bundle it belongs to. Set
+# only for Wine itself, right before it starts.
+name_session() {
+    [ -x "$SESSION_EXE" ] && export CFProcessPath="$SESSION_EXE"
+    return 0
+}
 
 DATA_DIR="${AUDITION15_DATA_DIR:-$HOME/Library/Application Support/Audition 1.5}"
 LOG_DIR="${AUDITION15_LOG_DIR:-$HOME/Library/Logs/Audition 1.5}"
@@ -652,7 +662,7 @@ ensure_rosetta() {
         return 1
     fi
     local answer
-    answer="$(ask "AuditionM1.5 needs Apple's Rosetta to run on this Mac.
+    answer="$(ask "AuditionM needs Apple's Rosetta to run on this Mac.
 
 Install Rosetta now? Installing it means accepting Apple's Rosetta licence terms." "Install Rosetta" "Quit")"
     [ "$answer" = "Install Rosetta" ] || return 1
@@ -664,7 +674,7 @@ Install Rosetta now? Installing it means accepting Apple's Rosetta licence terms
 
 init_prefix() {
     [ -f "$WINEPREFIX/system.reg" ] && return 0
-    progress_start "Setting up AuditionM1.5 for first use.
+    progress_start "Setting up AuditionM for first use.
 
 This takes a minute or two and only happens once."
     mkdir -p "$DATA_DIR"
@@ -681,7 +691,7 @@ choose_package() {
         return 1
     fi
     local answer
-    answer="$(ask "Welcome to AuditionM1.5.
+    answer="$(ask "Welcome to AuditionM.
 
 To finish setting up, choose the Audition15-Transfer.zip that was made on your Windows PC. It holds your own copy of Audition 1.5 and your settings.
 
@@ -917,6 +927,7 @@ launch() {
     log "starting Audition.exe (wrapper $WRAPPER_VERSION, WINEDEBUG=$WINEDEBUG)"
     # Wine takes over this process. The app's native stub stays alive as its
     # parent, which is what makes macOS ask for the microphone as this app.
+    name_session
     exec "$WINE_MAIN" "$INSTALL_WIN\\Audition.exe" "${args[@]}" >"$LOG_DIR/wine.log" 2>&1
 }
 
@@ -980,6 +991,7 @@ while [ $# -gt 0 ]; do
             # The same, through the loader copy that Audition itself is started with.
             shift
             ensure_rosetta || exit 1
+            name_session
             exec "$WINE_MAIN" "$@"
             ;;
         *) PASS_ARGS+=("$1") ;;
@@ -990,7 +1002,7 @@ done
 log "launcher start (wrapper $WRAPPER_VERSION, macOS $(/usr/bin/sw_vers -productVersion 2>/dev/null), $(uname -m))"
 
 [ -x "$WINE" ] || fatal "The Wine engine is missing from this app. Please download the app again."
-ensure_rosetta || fatal "AuditionM1.5 cannot start without Rosetta."
+ensure_rosetta || fatal "AuditionM cannot start without Rosetta."
 
 if option_key_held; then
     maintenance_menu
@@ -1025,9 +1037,9 @@ log "microphone permission: $MIC_STATUS"
 case "$MIC_STATUS" in
     denied | restricted)
         if [ ! -f "$DATA_DIR/.mic-notice" ]; then
-            alert "macOS is not letting AuditionM1.5 use audio inputs, so recording will not work. Playback is not affected.
+            alert "macOS is not letting AuditionM use audio inputs, so recording will not work. Playback is not affected.
 
-To allow it, open System Settings > Privacy & Security > Microphone and switch on AuditionM1.5 (or Terminal, if you started it from Terminal). Then open Audition again."
+To allow it, open System Settings > Privacy & Security > Microphone and switch on AuditionM (or Terminal, if you started it from Terminal). Then open Audition again."
             : >"$DATA_DIR/.mic-notice"
         fi
         ;;

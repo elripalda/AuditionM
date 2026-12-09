@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks a freshly built "AuditionM1.5.app" as far as is possible without any
+# Checks a freshly built "AuditionM.app" as far as is possible without any
 # Adobe software: Wine starts, a 32-bit Windows program runs, and the first-run
 # import works end to end on a stand-in transfer package.
 #
@@ -114,7 +114,7 @@ echo "    $OUTPUT"
 
 echo "==> The session app's loader works as well"
 SESSION_LOADER=""
-for candidate in "$APP"/Contents/Resources/*.app/Contents/MacOS/wine; do
+for candidate in "$APP"/Contents/Resources/*.app/Contents/MacOS/AuditionM; do
     SESSION_LOADER="$candidate"
 done
 echo "    ${SESSION_LOADER#"$APP"/}"
@@ -136,13 +136,35 @@ echo "-------------------"
 "$LAUNCH" --after-exit 0
 
 echo "==> What macOS calls the running program (for information only)"
-# Starts a small windowed Windows program through the session app and asks
-# macOS what it registered. It should be named after the app, not "wine".
+# Starts a small windowed Windows program and asks macOS what it registered.
+# It should be named after the app, not "wine". The bold name in the menu bar
+# is the title of the second menu bar item (the first is the Apple menu).
+show_names() {
+    lsappinfo list 2>/dev/null | grep -i -E 'audition|wine' | cut -c1-160 | sed 's/^/    /' || true
+    perl -e 'alarm 25; exec @ARGV' osascript -e 'tell application "System Events"
+        set out to ""
+        repeat with p in (every process whose background only is false)
+            try
+                set out to out & (name of p) & " => " & (name of menu bar item 2 of menu bar 1 of p) & "; "
+            end try
+        end repeat
+        return out
+    end tell' 2>&1 | cut -c1-400 | sed 's/^/    menu bar titles: /' || true
+}
+stop_wine() {
+    WINEPREFIX="$PREFIX" "$APP/Contents/Resources/wine/bin/wineserver" -k >/dev/null 2>&1 || true
+    sleep 2
+}
+echo "    Started the way the app starts Audition:"
 "$LAUNCH" --wine-main notepad >/dev/null 2>&1 &
 sleep 10
-lsappinfo list 2>/dev/null | grep -i -E 'audition|wine' | cut -c1-160 | sed 's/^/    /' || true
-WINEPREFIX="$PREFIX" "$APP/Contents/Resources/wine/bin/wineserver" -k >/dev/null 2>&1 || true
-sleep 2
+show_names
+stop_wine
+echo "    Started through the plain starter, without the program path hint:"
+"$LAUNCH" --wine notepad >/dev/null 2>&1 &
+sleep 10
+show_names
+stop_wine
 
 echo "==> Second run does not ask to import again"
 "$LAUNCH" --no-launch

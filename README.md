@@ -1,4 +1,4 @@
-# AuditionM1.5
+# AuditionM
 
 Run your own copy of Adobe Audition 1.5 (2004) on an Apple silicon Mac as a
 standalone app, and use the Audio Unit plugins installed on that Mac inside it.
@@ -55,8 +55,8 @@ copy and your serial number.**
 
 ### 2. Get the app
 
-Download `AuditionM1.5-mac-<version>.zip` from the Releases page, unzip it, and
-drag **AuditionM1.5** into Applications.
+Download `AuditionM-mac-<version>.zip` from the Releases page, unzip it, and
+drag **AuditionM** into Applications.
 
 ### 3. Allow it to open (once per download)
 
@@ -64,7 +64,7 @@ The app is not signed with an Apple developer account, so macOS blocks it at
 first. In Terminal:
 
 ```bash
-xattr -dr com.apple.quarantine "/Applications/AuditionM1.5.app"
+xattr -dr com.apple.quarantine "/Applications/AuditionM.app"
 ```
 
 ### 4. First launch
@@ -78,7 +78,7 @@ was made without the Windows install record. Make it again with the current
 tool and import it again:
 
 ```bash
-"/Applications/AuditionM1.5.app/Contents/MacOS/Audition15" --import ~/Downloads/Audition15-Transfer.zip
+"/Applications/AuditionM.app/Contents/MacOS/Audition15" --import ~/Downloads/Audition15-Transfer.zip
 ```
 
 ## Mac plugins in Audition
@@ -105,8 +105,8 @@ helper that hosts the real plugin.
   font installed on the Mac, or to go back to the 2004 look:
 
   ```bash
-  "/Applications/AuditionM1.5.app/Contents/MacOS/Audition15" --font "Verdana"
-  "/Applications/AuditionM1.5.app/Contents/MacOS/Audition15" --font classic
+  "/Applications/AuditionM.app/Contents/MacOS/Audition15" --font "Verdana"
+  "/Applications/AuditionM.app/Contents/MacOS/Audition15" --font classic
   ```
 
 - **Recording:** connect and select your audio interface before opening the
@@ -128,8 +128,8 @@ On a Mac with the Xcode command line tools and Homebrew (for `mingw-w64`):
 
 ```bash
 bash mac/build.sh
-bash mac/ci-smoke-test.sh "dist/AuditionM1.5.app"
-bash bridge/ci-bridge-test.sh "dist/AuditionM1.5.app"
+bash mac/ci-smoke-test.sh "dist/AuditionM.app"
+bash bridge/ci-bridge-test.sh "dist/AuditionM.app"
 ```
 
 GitHub Actions does the same on every push to `main` and publishes a release

@@ -1,4 +1,4 @@
-# AuditionM1.5: project briefing
+# AuditionM: project briefing
 
 Read this first. It is the handover for any Claude session working on this
 repository.
@@ -40,7 +40,7 @@ Rosetta, handles 32-bit programs). A copy of the loader sits at
 `Contents/MacOS/wine` with `Contents/lib` linking to the Wine libraries. The
 app is `LSUIElement`; the visible Dock entry is the Audition process.
 
-Names: the project and the app are "AuditionM1.5". Internal names were kept
+Names: the project and the app are "AuditionM". Internal names were kept
 so existing setups carry over: the executable is `Audition15`, the bundle
 identifier is `local.audition15.mac`, and the data and log folders are named
 `Audition 1.5`.

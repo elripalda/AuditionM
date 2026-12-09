@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds "AuditionM1.5.app": this project's launcher plus a pinned Wine build.
+# Builds "AuditionM.app": this project's launcher plus a pinned Wine build.
 # The result contains no Adobe software. Run on macOS: bash mac/build.sh
 set -euo pipefail
 
@@ -16,9 +16,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 SRC="$ROOT/mac"
 WORK="$ROOT/build"
 OUT="$ROOT/dist"
-APP="$OUT/AuditionM1.5.app"
+APP="$OUT/AuditionM.app"
 RES="$APP/Contents/Resources"
-ZIP="$OUT/AuditionM1.5-mac-$VERSION.zip"
+ZIP="$OUT/AuditionM-mac-$VERSION.zip"
 
 rm -rf "$WORK" "$OUT"
 mkdir -p "$WORK" "$OUT" "$APP/Contents/MacOS" "$RES"
@@ -57,31 +57,37 @@ rm -rf "$RES/wine/include" "$RES/wine/share/man"
 printf '%s\n%s\n' "$WINE_URL" "sha256:$WINE_SHA256" >"$RES/wine-source.txt"
 
 echo "==> Session app (what the Mac shows while Audition is running)"
-# The running Audition is a Wine process. macOS names a running program after
-# the app bundle whose main executable it is; a loader that merely sits inside
-# this app shows up as "Wine" in the menu bar and the Dock. So the loader gets
-# a small bundle of its own, named like the app, and Audition is started
-# through it. It finds the rest of Wine through its Contents/lib link.
-# The native stub still stays alive as its parent, so microphone requests are
-# made for this app and use the text in this app's Info.plist.
+# The running Audition is a Wine process, and macOS would call it "wine".
+# Three things work against that; CI asks macOS for the name to check them.
 #
-# bin/wine is only a starter that hands over to the real loader in
-# lib/wine/x86_64-unix, so wrapping bin/wine does not work: the program that
-# ends up running is the other file. The bundle therefore holds a copy of the
-# real loader. That loader looks for ntdll.so beside itself first, so a link
-# to it sits there too; everything else Wine finds from ntdll.so's real place.
-SESSION="$RES/AuditionM1.5.app"
+# 1. A small bundle named like the app, holding a copy of the real loader
+#    (bin/wine is only a starter), with a link to ntdll.so beside it. Audition
+#    is started through it. On its own this is not enough: Wine starts itself
+#    again from lib/wine/x86_64-unix, the real place of ntdll.so, so the
+#    program that ends up running is the loader there.
+# 2. The launcher sets CFProcessPath to this bundle's executable. macOS's
+#    CoreFoundation takes that as the program's own path, so this bundle and
+#    its Info.plist count as the running program's.
+# 3. A copy of the Info.plist beside the real loader, which CoreFoundation
+#    reads for a program that is not inside an app bundle.
+#
+# The native stub still stays alive as the parent, so microphone requests are
+# made for this app and use the text in this app's Info.plist.
+SESSION="$RES/AuditionM.app"
+SESSION_EXE="$SESSION/Contents/MacOS/AuditionM"
 UNIXLIB="$RES/wine/lib/wine/x86_64-unix"
 test -f "$UNIXLIB/wine"
 test -f "$UNIXLIB/ntdll.so"
 mkdir -p "$SESSION/Contents/MacOS" "$SESSION/Contents/Resources"
-cp "$UNIXLIB/wine" "$SESSION/Contents/MacOS/wine"
+cp "$UNIXLIB/wine" "$SESSION_EXE"
 ln -s ../../../wine/lib/wine/x86_64-unix/ntdll.so "$SESSION/Contents/MacOS/ntdll.so"
-sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" "$SRC/SessionInfo.plist" >"$SESSION/Contents/Info.plist"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" -e "s/@EXECUTABLE@/AuditionM/g"     "$SRC/SessionInfo.plist" >"$SESSION/Contents/Info.plist"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" -e "s/@EXECUTABLE@/wine/g"     "$SRC/SessionInfo.plist" >"$UNIXLIB/Info.plist"
 plutil -lint "$SESSION/Contents/Info.plist"
+plutil -lint "$UNIXLIB/Info.plist"
 printf 'APPL????' >"$SESSION/Contents/PkgInfo"
 test -f "$SESSION/Contents/MacOS/ntdll.so"
-echo "    real loader: $(file -b "$SESSION/Contents/MacOS/wine" | head -n 1)"
+echo "    real loader: $(file -b "$SESSION_EXE" | head -n 1)"
 {
     otool -P "$RES/wine/bin/wine" || true
 } >"$WORK/loader-info.txt" 2>/dev/null

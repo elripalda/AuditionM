@@ -41,16 +41,16 @@ jobs:
         run: bash mac/build.sh
 
       - name: Smoke test
-        run: bash mac/ci-smoke-test.sh "dist/AuditionM1.5.app"
+        run: bash mac/ci-smoke-test.sh "dist/AuditionM.app"
 
       # Runs for releases too, so one build both tests and publishes.
       - name: Plugin bridge test
-        run: bash bridge/ci-bridge-test.sh "dist/AuditionM1.5.app"
+        run: bash bridge/ci-bridge-test.sh "dist/AuditionM.app"
 
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: AuditionM1.5-mac
+          name: AuditionM-mac
           path: dist/*.zip
           compression-level: 0
           if-no-files-found: error
@@ -61,5 +61,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.zip \
-            --title "AuditionM1.5 $GITHUB_REF_NAME" \
+            --title "AuditionM $GITHUB_REF_NAME" \
             --notes "App shell with Wine inside. Contains no Adobe software: on first launch it imports your own Audition15-Transfer.zip. See the README for install steps."

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Info.plist of the small "session" bundle inside the app. Its main executable
-  is the Wine loader, so the running Audition is named after this bundle in
-  the menu bar and the Dock.
+  Info.plist that names the running Audition, which is a Wine process, after
+  the app. build.sh writes it twice: into the small "session" bundle inside
+  the app, and beside the real Wine loader. See build.sh for why.
 
   LSUIElement is deliberate: Wine expects to start without a Dock presence and
   to turn itself into a regular app, building its menus, when its first window
@@ -14,9 +14,9 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>AuditionM1.5</string>
+    <string>AuditionM</string>
     <key>CFBundleExecutable</key>
-    <string>wine</string>
+    <string>@EXECUTABLE@</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
@@ -24,7 +24,7 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>AuditionM1.5</string>
+    <string>AuditionM</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
