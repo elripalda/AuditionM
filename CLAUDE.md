@@ -201,7 +201,10 @@ Learned from real use:
   ones that can run stereo in and out get a stand-in (`layout=` in what
   `--describe` prints; `.all-plugin-variants` in the data folder lists all).
 - Nobody is asked to choose makers any more. `plugin-makers.txt` still limits
-  the list for those who want that (maintenance menu).
+  the list for those who want that (maintenance menu), which also leaves
+  `.makers-by-hand` beside it. A `plugin-makers.txt` without that note is an
+  answer to the old first-start question: it is moved aside once
+  (`plugin-makers.txt.before-1.0`) so it stops limiting the list.
 - Some plugins print their own messages to standard output while loading;
   `--describe` writes its answer to a saved copy of standard output.
 - Third-party Audio Units process audio correctly through the bridge.

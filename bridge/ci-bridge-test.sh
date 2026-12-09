@@ -110,7 +110,18 @@ echo "==> A second start does not redo the plugin list"
 AGAIN="$("$LAUNCH" --bridge-setup)"
 [ "$AGAIN" = "$COUNT" ]
 
-echo "==> Showing only chosen makers"
+echo "==> A maker choice left by a version before 1.0 no longer limits the list"
+# Those versions asked for makers at first start; nobody is asked any more.
+printf 'Nobody Inc\n' >"$OUT/data/plugin-makers.txt"
+OLD="$("$LAUNCH" --bridge-setup)"
+echo "    with an old choice of a maker that does not exist: $OLD"
+[ "$OLD" = "$COUNT" ]
+test ! -e "$OUT/data/plugin-makers.txt"
+test -f "$OUT/data/plugin-makers.txt.before-1.0"
+
+echo "==> Showing only makers chosen by hand"
+# What the maintenance menu leaves behind: the list, and a note that it was chosen by hand.
+: >"$OUT/data/.makers-by-hand"
 printf 'Nobody Inc\n' >"$OUT/data/plugin-makers.txt"
 NONE="$("$LAUNCH" --bridge-setup)"
 echo "    with a maker that does not exist: $NONE"

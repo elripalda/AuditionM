@@ -618,7 +618,20 @@ Hold Command to pick more than one. You can change this later from the maintenan
     else
         printf '%s\n' "$picked" | tr '\r' '\n' | sed -e 's/ ([0-9]*)$//' -e '/^$/d' >"$MAKERS_FILE"
     fi
+    # A choice made here is the user's own and stays (see forget_old_maker_choice).
+    : >"$DATA_DIR/.makers-by-hand"
     log "bridge: makers chosen: $(tr '\n' ',' <"$MAKERS_FILE")"
+}
+
+# Versions before 1.0 asked at first start which plugin makers to list,
+# because a long list did not show whole. The question is gone, and an answer
+# given to it must not go on limiting the list. A choice made since, by hand
+# from the maintenance menu, is marked as such and kept.
+forget_old_maker_choice() {
+    [ -s "$MAKERS_FILE" ] || return 0
+    [ -f "$DATA_DIR/.makers-by-hand" ] && return 0
+    mv "$MAKERS_FILE" "$MAKERS_FILE.before-1.0" 2>/dev/null || return 0
+    log "bridge: the choice of plugin makers made for an earlier version no longer limits the list"
 }
 
 # Looks at one plugin in its own short-lived process, so one that hangs or
@@ -660,6 +673,7 @@ generate_standins() {
     local type subtype manufacturer name info base target shown maker n=0 count=0 total wanted=0 looked=0 skipped=0
     local signature pids=""
 
+    forget_old_maker_choice
     if ! "$BRIDGE_HOST" --list >"$fresh" 2>>"$LOG_DIR/bridge.log"; then
         log "bridge: could not list the Mac's plugins"
         rm -f "$fresh"
