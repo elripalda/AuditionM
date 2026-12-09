@@ -35,15 +35,18 @@ language and give numbered steps.
 | `mac/launcher.sh` | `Contents/Resources` | First-run setup of the Wine prefix, import of the transfer zip, keyboard and font settings, plugin stand-ins, log rotation, problem reports, then `exec`s Wine with `Audition.exe`. bash 3.2, stock macOS tools only. |
 | `mac/build.sh` | CI or a Mac | Downloads the pinned Wine build (URL and sha256 at the top), builds the bridge, assembles and ad-hoc signs the app, zips it. |
 | `mac/ci-smoke-test.sh`, `bridge/ci-bridge-test.sh` | CI | Test everything possible without Adobe files, using placeholder packages and Apple's own Audio Units. |
-| `shim/win/` | Inside Audition | `auditionm.dll` (`shim.c`, `openfile.c`), a 32-bit library of our own that the running Audition loads, and `auditionm-start.exe` (`start.c`), which starts Audition and has it load the library. See "In-app shim". |
+| `shim/win/` | Inside Audition | `auditionm.dll` (`shim.c`, `menutext.c`, `redirect.c`, `openfile.c`, `popup.c`, `arrivals.c`), a 32-bit library of our own that the running Audition loads, and `auditionm-start.exe` (`start.c`), which starts Audition and has it load the library. See "In-app shim". |
 | `shim/mac/shim_unix.m` | Inside the Wine process | The library's Mac half (`auditionm.so`): the Mac menu bar, title bar colours, the Dock icon, the Mac file window. |
 | `shim/test/menuapp.c`, `shim/ci-shim-test.sh` | CI | A stand-in Windows program with menus, and a test that drives the Mac menu bar through System Events and takes screenshots. |
-| `.github/workflows/build.yml` | GitHub Actions | Builds and tests on every push to `main` and on manual runs; a tag starting with `v` also makes a draft release. |
+| `.github/workflows/build.yml` | GitHub Actions | Builds and tests on every push to `main` and on manual runs; a manual run with `draft=<name>` also puts the build in a draft release, without a tag. |
+| `.github/workflows/ui.yml` | GitHub Actions | Compiles only the native part and takes a picture of every window; with `full=yes` a real first start of the whole app on a stand-in package. Starts by itself when the native part or the launcher changed. |
 
 Wine engine: Gcenx `wine-stable-11.0_1-macos-x64` (Intel build, runs through
-Rosetta, handles 32-bit programs). A copy of the loader sits at
-`Contents/MacOS/wine` with `Contents/lib` linking to the Wine libraries. The
-app is `LSUIElement`; the visible Dock entry is the Audition process.
+Rosetta, handles 32-bit programs). Audition is started through a copy of the
+real loader inside a small app of the same name in `Contents/Resources`
+(the "session app"); `mac/build.sh` explains under "Session app" why that and
+`CFProcessPath` are what make macOS call the running program AuditionM. The
+app itself is `LSUIElement`; the visible Dock entry is the Audition process.
 
 Names: the project and the app are "AuditionM". Internal names were kept
 so existing setups carry over: the executable is `Audition15`, the bundle
