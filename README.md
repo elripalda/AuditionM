@@ -30,6 +30,9 @@ run if Windows program files are committed.
 | The Mac's own file window for Open and Insert | New, same state. Hold Option while choosing the command to get the Windows one. |
 | Mac plugins sorted by maker in the Effects menu | New, same state. |
 | Right-click menus as Mac menus | New, same state. Menus that Audition draws itself stay as they are. |
+| Opening a sound or an Audition session from Finder, also while Audition is running | New, same state. |
+| A setup window and a launch splash of the app's own, in place of script dialogs | New. Checked from pictures taken on a test Mac; not yet tried on a user's Mac. |
+| An icon that follows the Mac's icon style (default, dark, clear, tinted) on macOS 26 | New. All looks drawn and checked with Apple's own icon tool. |
 
 Known limits:
 
@@ -74,9 +77,11 @@ xattr -dr com.apple.quarantine "/Applications/AuditionM.app"
 
 ### 4. First launch
 
-Open the app. It sets itself up (a minute or two), asks for the microphone,
-then asks for `Audition15-Transfer.zip`. After the import, Audition starts.
-Later launches go straight to Audition.
+Open the app. A setup window asks for `Audition15-Transfer.zip`: drop it in and
+press Start. It then shows three steps (preparing the Mac, installing your
+copy, finding your Mac plugins), asks for the microphone on the way, and
+starts Audition. Later launches show a short splash and go straight to
+Audition.
 
 If Audition says "The product not installed properly", the transfer package
 was made without the Windows install record. Make it again with the current
@@ -120,6 +125,12 @@ helper that hosts the real plugin.
   AuditionM menu, as in any Mac app, and so is Audition's Settings. Shortcuts
   are shown beside the items; pressing one is handled by Audition itself, as
   always.
+- **Opening from Finder:** right-click a sound, choose Open With, then
+  AuditionM. Audition 1.5 session files (`.ses`) open with a double-click.
+  If Audition is already running, the file opens in it.
+- **The icon** follows System Settings > Appearance > Icon & widget style on
+  macOS 26, like Apple's own: white tile by default, dark tile with Dark, and
+  the clear and tinted looks. Older systems show the white tile.
 - **Switching a piece off:** each of these is an empty file in
   `~/Library/Application Support/Audition 1.5`. Make it to switch the piece
   off, delete it to switch it back on, then open the app again.
@@ -169,15 +180,16 @@ The last one drives the Mac menu bar through System Events, so the terminal
 needs Accessibility permission for it. The layered icon needs Xcode 26 or
 later; without it the build uses the single-picture icon.
 
-GitHub Actions does the same on every push to `main` and prepares a draft
-release for every tag that starts with `v`.
+GitHub Actions does the same on every push to `main`. A manual run given a
+name such as `v1.0.0-rc1` also puts the build in a draft release, which only
+the repository's owner can see until it is published.
 
 ## Layout
 
 | Path | Purpose |
 |---|---|
 | `tools/package-install.ps1` | Windows: makes the transfer package from an installed Audition 1.5 |
-| `mac/stub.m` | The app's native entry point: asks for the microphone, runs the launcher, stays alive as its parent |
+| `mac/app/` | The app's native part: draws the setup window, the splash and the launcher's questions, asks for the microphone, runs the launcher and stays alive as its parent |
 | `mac/launcher.sh` | First-run setup, import, fonts, plugin list, starting Audition |
 | `mac/build.sh` | Downloads the pinned Wine build and assembles the app |
 | `mac/ci-smoke-test.sh` | Automated check of the app with placeholder files |

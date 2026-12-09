@@ -31,7 +31,7 @@ language and give numbered steps.
 | Piece | Where | Role |
 |---|---|---|
 | `tools/package-install.ps1` | Windows PC | Makes `Audition15-Transfer.zip` from the installed 1.5: program folder, VC++ 2003 runtime DLLs, settings files, the 1.5 registry branches and the Windows install record (Add/Remove Programs entry, where 1.5 keeps the name and serial). HKLM keys are stored under both the `WOW6432Node` path and the plain path. |
-| `mac/stub.m` | App main executable | Asks macOS for the microphone, notes whether an input device exists, starts the launcher, stays alive as its parent (so macOS attributes audio input to this app), then runs `launcher.sh --after-exit`. |
+| `mac/app/*.m` | App main executable | AppKit app. Draws every window before Audition's own (first-run setup, progress, launch splash, the launcher's questions), asks macOS for the microphone when the launcher says so, starts the launcher and stays alive as its parent (so macOS attributes audio input to this app), then runs `launcher.sh --after-exit`. Command-line modes pass straight through as before. `AM.h` lists the pieces; `AMApp.m` lists what the launcher can ask for; `AMPipes.m` explains the two named pipes they talk over. |
 | `mac/launcher.sh` | `Contents/Resources` | First-run setup of the Wine prefix, import of the transfer zip, keyboard and font settings, plugin stand-ins, log rotation, problem reports, then `exec`s Wine with `Audition.exe`. bash 3.2, stock macOS tools only. |
 | `mac/build.sh` | CI or a Mac | Downloads the pinned Wine build (URL and sha256 at the top), builds the bridge, assembles and ad-hoc signs the app, zips it. |
 | `mac/ci-smoke-test.sh`, `bridge/ci-bridge-test.sh` | CI | Test everything possible without Adobe files, using placeholder packages and Apple's own Audio Units. |
@@ -206,6 +206,50 @@ Learned from real use:
   `--describe` writes its answer to a saved copy of standard output.
 - Third-party Audio Units process audio correctly through the bridge.
 
+## Native windows (`mac/app/`)
+
+Everything the app shows before Audition's own window is drawn by the app's
+native part, in the look of the design boards: black waveform display, mint
+green `#4fe3a1`, dark glass cards, serif wordmark, level meter along the
+bottom edge. Views are placed by hand in flipped coordinates from the boards'
+measurements. The glass is drawn by the app (the backdrop out of focus under a
+tint), not a system material, so it looks the same on every macOS version.
+
+- The launcher stays in charge. It tells the native part what to show over two
+  named pipes in a private temporary folder (`AUDITIONM_UI_DIR`): `ui_send`
+  for one-way lines, `ui_request` for questions. `AMApp.m` lists every request;
+  `AMPipes.m` explains the pipes. Nothing stays open in the launcher between
+  requests, so nothing leaks into Wine or the plugin helper.
+- Without `AUDITIONM_UI_DIR` (command-line modes, `AUDITION15_NONINTERACTIVE`)
+  the launcher falls back to its osascript dialogs. The smoke and bridge tests
+  run that way and are unaffected.
+- First run in the native flow: setup window asks for the package (`setup`),
+  then `phase prepare`, `install`, `plugins`, then `launching` swaps to the
+  splash. A package that fails comes back with `setup-error`. The setup window
+  checks a chosen file at once through `launcher.sh --check-package`.
+- The microphone question is asked when the launcher sends `mic`, not before
+  the launcher starts, so first run opens with the setup window.
+- The splash closes when a normal window owned by another process named
+  AuditionM is on screen, or 90 seconds after `launching`. The native part then
+  hands the foreground to that process and gives up its Dock presence.
+- Pictures: `mac/assets/` holds the waveform and the serif wordmark as PNGs
+  (rendered from `docs/brand/wave.svg` and from EB Garamond with a headless
+  browser); the speaker is `docs/brand/speaker.png`.
+- Tests: `.github/workflows/ui.yml` compiles only the native part and takes a
+  picture of every window (`--ui-demo <mode>`), then runs the real launcher
+  functions against the real windows (`mac/app/ci-flow.sh`). Dispatch it with
+  `full=yes` for a real first start of the whole app on a stand-in package.
+  Test switches (`AUDITIONM_UI_TEST=1` and friends) are read only then.
+- Files opened from Finder: before the launcher starts they are added to its
+  arguments (`application:openURLs:` collects them for 0.15 s); after that the
+  native part runs `launcher.sh --open` with them, and the shim inside
+  Audition takes it from there (see "Files from Finder" under the shim).
+- Commands the native part passes straight to the launcher, without becoming
+  an app with windows, are listed in `AMIsSession` in `main.m`; a new
+  launcher option that starts no session belongs in that list.
+- Not done: installing straight from Adobe's installer (the form reveals a
+  serial field and says so).
+
 ## On a user's Mac
 
 - Data: `~/Library/Application Support/Audition 1.5/` (`prefix/` is the Wine
@@ -231,7 +275,11 @@ Learned from real use:
   name, the menu bar title and the Dock tile all read AuditionM. Not yet
   confirmed on a user's Mac.
 - A user who keeps the app in the Dock may see two tiles while it runs: the
-  kept one, and the session's. Untested.
+  kept one, and the session's. And "Keep in Dock" chosen on the running tile
+  keeps the small app inside, which cannot start Audition by itself. Being
+  tried: the running program counted as the app itself (`name_session` in
+  the launcher, `AUDITIONM_IDENTITY=app` or `.one-dock-tile`); the shim test
+  keeps the app in the Dock and takes a picture of each way.
 - The Option-key maintenance menu and the maker chooser window have not been
   confirmed on a real Mac.
 - The report summary reads only `wine.log`; a failed run may be in
@@ -247,16 +295,18 @@ Mac app, with every Mac plugin reachable and no visible trace of Wine.
    GitHub's Macs (macOS 26 and 15) with the stand-in program. Needs a run
    with Audition on the owner's Mac.
 2. Native first-run setup, progress and launch splash in place of the script
-   dialogs: being built on branch `feature/native-shell`.
+   dialogs: built (`mac/app/`), every window checked from pictures taken on
+   GitHub's Mac. Needs a run on the owner's Mac.
 3. Setting up straight from the owner's Audition 1.5 installer and serial
    number, as on the setup screen design: not started. Needs the installer
    to be tried under Wine on the owner's Mac; the transfer package route
    stays as the one known to work.
-4. Double-click an audio file or session in Finder to open it: the document
-   types and the cold start are on `feature/native-shell`; handing a file to
-   the Audition already running is in the shim (`arrivals.c`). The native
-   part still has to call `launcher.sh --open` for files that arrive while
-   Audition runs.
+4. Double-click an audio file or session in Finder to open it: built end to
+   end (document types, cold start through the launcher's arguments, a
+   running Audition through `--open` and the shim). The hand-over inside the
+   program passes with the stand-in; which of its ways Audition takes is for
+   the owner's test run to show. Dropping a file on the running Dock tile is
+   not handled.
 5. Then: sharper text, and whatever the owner's test run turns up.
 
 Wine is LGPL: its name may disappear from everyday use, but the credits
