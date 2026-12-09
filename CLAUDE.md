@@ -121,23 +121,40 @@ What it does:
 - While one of these Mac windows or menus is up, the Windows side keeps
   serving the program's messages (`shim_serve_messages`), as the loop of a
   Windows dialog or menu would.
+- **Files from Finder while the program runs.** `launcher.sh --open FILE...`
+  writes a request (Windows paths, one per line, `.tmp` then renamed to
+  `.txt`) into `open-requests` in the data folder. The shim's thread picks
+  requests up and hands over one file at a time, only while the main window
+  is enabled and answering: a sound through the command titled "Open..." in
+  the first menu, a `.ses` through "Open Session..." anywhere in the menu
+  bar, with the redirected `GetOpenFileName` answering with that file instead
+  of showing a window; if there is no such command, or the program does not
+  ask for a file within five seconds, the file is sent as `WM_DROPFILES` to
+  the main window or the largest window inside it that takes dropped files.
+  Which of the two Audition needs is not known yet.
 
 Source files of the Windows half: `shim.c` (thread, main window, menu bar,
 colours), `menutext.c` (menu to text), `redirect.c` (the jumps),
-`openfile.c`, `popup.c`.
+`openfile.c`, `popup.c`, `arrivals.c` (files from Finder).
 
 Switches, as empty files in the data folder: `.no-shim`, `.keep-window-menu`,
 `.no-title-tint`, `.classic-open-window`, `.classic-popup-menus`,
 `.flat-plugin-list`, `.program-icon`.
 The shim writes `shim.log`, and what it read from the menu bar to `menu.log`,
-in the log folder.
+in the log folder. `shim.log` is written to be read after a user's first run:
+the main window's class and whether it takes dropped files, how the program
+asks for a file to open (flags, whether it watches or extends its own file
+window), and for each right-click menu whether it became a Mac menu and why
+not. It never holds a file name, a folder or a window title.
 
 Testing it:
 
 - On the Windows PC used for development: `clang --target=i686-pc-windows-msvc
   -fsyntax-only` checks the Windows half; a native build with the MSYS2 ucrt64
-  gcc runs the stand-in program hidden (`MENUAPP_HIDDEN=1`,
-  `MENUAPP_LOAD_SHIM=<dll>`) to check menu reading and the menu strip.
+  gcc runs the stand-in program hidden (`MENUAPP_HIDDEN=1`, or `2` for shown
+  but far off the screen, which handing files over needs;
+  `MENUAPP_LOAD_SHIM=<dll>`) to check menu reading, the menu strip and files
+  arriving as drops. The jumps exist only in the 32-bit build.
 - On GitHub's Macs (macOS 26, with a real screen session):
   `shim/ci-shim-test.sh` starts the stand-in program through
   `--shim-run`, reads and clicks the Mac menu bar with System Events, and
@@ -190,7 +207,8 @@ Learned from real use:
   `bridge.log`, `wine.log` for the last run, `wine.1.log` to `wine.5.log`).
 - Useful commands (the stub passes arguments to the launcher):
   `--report`, `--import <zip>`, `--install <installer>`, `--no-launch`,
-  `--font modern|classic`, `--shim-run <program>`,
+  `--font modern|classic`, `--shim-run <program>`, `--open <file>...` (to
+  the Audition already running),
   `--bridge-setup`, `--wine <args>`, `--wine-main <args>`, `--version`.
 - Detailed audio logging: create `.detailed-logging` in the data folder.
 
@@ -218,17 +236,21 @@ The owner wants one deliberate first public release, 1.0, that feels like a
 Mac app, with every Mac plugin reachable and no visible trace of Wine.
 
 1. In-app shim (menu bar, no window menu strip, title bar colour, Dock icon,
-   plugins by maker, Mac file window): built, passing on GitHub's Macs with
-   the stand-in program. Needs a run with Audition on the owner's Mac.
+   plugins by maker, Mac file window, right-click menus): built, passing on
+   GitHub's Macs (macOS 26 and 15) with the stand-in program. Needs a run
+   with Audition on the owner's Mac.
 2. Native first-run setup, progress and launch splash in place of the script
    dialogs: being built on branch `feature/native-shell`.
 3. Setting up straight from the owner's Audition 1.5 installer and serial
    number, as on the setup screen design: not started. Needs the installer
    to be tried under Wine on the owner's Mac; the transfer package route
    stays as the one known to work.
-4. Double-click an audio file or session in Finder to open it.
-5. Then: sharper text, the program's right-click menus, and whatever the
-   owner's test run turns up.
+4. Double-click an audio file or session in Finder to open it: the document
+   types and the cold start are on `feature/native-shell`; handing a file to
+   the Audition already running is in the shim (`arrivals.c`). The native
+   part still has to call `launcher.sh --open` for files that arrive while
+   Audition runs.
+5. Then: sharper text, and whatever the owner's test run turns up.
 
 Wine is LGPL: its name may disappear from everyday use, but the credits
 (About window, README) must keep naming it and where its source is.
@@ -247,6 +269,16 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
   minute, never `gh run watch`. When a call is refused, wait for the reset.
 - GitHub's Apple silicon runners are sometimes out of capacity ("job was not
   acquired by Runner"); rerun. Intel runners do not work: Wine setup hangs.
+  The workflow builds on `macos-26`, whose Xcode 26 is the first that can
+  compile the layered icon; `macos-15` builds with the plain icon, and a tag
+  build refuses to go on without the layered one. The `macos-14` label no
+  longer exists; a run asked for it is cancelled by GitHub. The account gets
+  about two Macs at a time, so runs of two branches queue behind each other.
+- The build draws every look of the icon with Xcode's own `ictool` and
+  uploads the pictures as the `icon-previews` artifact. On macOS 26 the Dock
+  follows System Settings > Appearance > Icon & widget style (Default, Dark,
+  Clear, Tinted), not dark mode alone: with Default, Apple's own icons stay
+  light in dark mode too, and so does this one.
 - Every app change costs a user a 300 MB download and a reinstall. Batch
   fixes, and get diagnostic data before building when one command can give it.
 - Commands typed into a shell heredoc have had doubled backslashes halved on

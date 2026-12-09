@@ -70,6 +70,9 @@ MAKERS_FILE="$DATA_DIR/plugin-makers.txt"
 SHIM_DLL="$WINE_HOME/lib/wine/i386-windows/auditionm.dll"
 SHIM_SO="$WINE_HOME/lib/wine/x86_64-unix/auditionm.so"
 SHIM_START="$RES/shim/auditionm-start.exe"
+# Where a file opened from Finder is left for the Audition that is already
+# running (--open writes a request here; the shim inside Audition takes it).
+OPEN_REQUESTS="$DATA_DIR/open-requests"
 
 PROGRESS_PID=""
 FORCE_IMPORT=0
@@ -1034,7 +1037,36 @@ prepare_shim() {
     if [ -f "$DATA_DIR/.classic-popup-menus" ]; then
         export AUDITIONM_CLASSIC_POPUPS=1
     fi
+    # Files opened from Finder while Audition runs arrive as requests in this
+    # folder. Whatever lies there now was meant for an earlier run.
+    mkdir -p "$OPEN_REQUESTS"
+    rm -f "$OPEN_REQUESTS"/*.txt "$OPEN_REQUESTS"/*.tmp 2>/dev/null
+    export AUDITIONM_OPEN_REQUESTS="$(to_z "$OPEN_REQUESTS")"
     return 0
+}
+
+# Leaves a request for the running Audition to open these files. One Windows
+# path per line; written under another name first, so the shim never reads
+# half a request.
+request_open() {
+    local file request
+    mkdir -p "$OPEN_REQUESTS" || return 1
+    request="$OPEN_REQUESTS/$$-$(date +%s)-$RANDOM"
+    : >"$request.tmp" || return 1
+    for file in "$@"; do
+        [ -f "$file" ] || continue
+        case "$file" in
+            /*) ;;
+            *) file="$PWD/$file" ;;
+        esac
+        printf '%s\n' "$(to_z "$file")" >>"$request.tmp"
+    done
+    if [ -s "$request.tmp" ]; then
+        mv "$request.tmp" "$request.txt"
+    else
+        rm -f "$request.tmp"
+        return 1
+    fi
 }
 
 launch() {
@@ -1148,6 +1180,16 @@ while [ $# -gt 0 ]; do
             }
             name_session
             exec "$WINE_MAIN" "$SHIM_START" "$@"
+            ;;
+        --open)
+            # Hand files to the Audition that is already running, as the app
+            # does for a sound or session opened from Finder meanwhile.
+            shift
+            if request_open "$@"; then
+                exit 0
+            fi
+            printf 'usage: --open FILE...  (while Audition is running)\n' >&2
+            exit 1
             ;;
         *) PASS_ARGS+=("$1") ;;
     esac

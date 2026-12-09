@@ -69,7 +69,7 @@ fi
 
 echo "==> Stand-in program"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -static-libgcc \
-    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32 -lcomdlg32
+    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32 -lcomdlg32 -lshell32
 
 echo "==> Windows environment"
 "$LAUNCH" --no-launch
@@ -309,6 +309,24 @@ OPENED="$(grep '^OPENSEVERAL ' "$T/app.log" | tail -n 1 | tr -d '\r')"
 echo "    $OPENED"
 grep -q 'sounds|one test\.wav|two\.wav name_at=' <<<"$OPENED"
 grep 'file window' "$T/run.log" | tail -n 4 | cut -c1-160 | sed 's/^/    /' || true
+sleep 1
+
+echo "==> A file opened from Finder reaches the program that is already running"
+# What the app does when a sound is double-clicked in Finder while the program
+# runs: the launcher leaves a request, and the shim inside the program acts on it.
+grep 'files from outside' "$T/logs/shim.log" | tail -n 1 | sed 's/^/    /'
+printf 'data' >"$T/sounds/mix.ses"
+: >"$T/open-reply.txt"
+bash "$APP/Contents/Resources/launcher.sh" --open "$T/sounds/two.wav"
+# A sound goes through the program's own Open command, and no file window shows.
+wait_for 'OPEN file=.*sounds\\two\.wav' "$T/app.log" 25
+echo "    $(grep '^OPEN ' "$T/app.log" | tail -n 1 | tr -d '\r')"
+# The stand-in has no Open Session command, so a session reaches it as a dropped file.
+bash "$APP/Contents/Resources/launcher.sh" --open "$T/sounds/mix.ses"
+wait_for '^DROP count=1 first=.*sounds\\mix\.ses' "$T/app.log" 25
+echo "    $(grep '^DROP ' "$T/app.log" | tail -n 1 | tr -d '\r')"
+grep -E 'from outside|handed over' "$T/logs/shim.log" | tail -n 6 | cut -c1-200 | sed 's/^/    /' || true
+test -z "$(ls "$T/data/open-requests" 2>/dev/null)"
 sleep 1
 
 echo "==> More pictures: the Help menu, and the Dock icon in dark mode"

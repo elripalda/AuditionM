@@ -374,8 +374,16 @@ static void find_and_attach_frame(void) {
     } else {
         SetWindowLongPtrA(found, GWLP_WNDPROC, (LONG_PTR)frame_wndproc);
     }
-    shim_log("main window %p attached (%s, window menu %s)", (void *)found, frame_unicode ? "unicode" : "ansi",
-             hide_window_menu ? "hidden" : "kept");
+    {
+        /* For problem reports: what kind of window it is. Never its title, which can name a file. */
+        char class_name[80];
+        if (GetClassNameA(found, class_name, sizeof(class_name)) <= 0) {
+            class_name[0] = 0;
+        }
+        shim_log("main window %p attached (%s, window menu %s, class \"%s\", takes dropped files: %s)", (void *)found,
+                 frame_unicode ? "unicode" : "ansi", hide_window_menu ? "hidden" : "kept", class_name,
+                 (GetWindowLongW(found, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) ? "yes" : "no");
+    }
     if (hide_window_menu) {
         SetWindowPos(found, NULL, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
@@ -577,6 +585,7 @@ static DWORD WINAPI shim_thread(void *unused) {
     } else {
         shim_log("started without a Mac half (not running under Wine)");
     }
+    arrivals_install();
 
     for (;;) {
         struct shim_wait_event event;
@@ -622,6 +631,7 @@ static DWORD WINAPI shim_thread(void *unused) {
             refresh_effects_once();
             last_colours = now;
         }
+        arrivals_tick(frame, frame_attached_at);
     }
     return 0;
 }

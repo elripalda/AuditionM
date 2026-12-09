@@ -25,8 +25,15 @@ typedef BOOL(WINAPI *track_ex_t)(HMENU, UINT, int, int, HWND, TPMPARAMS *);
 
 static struct shim_redirect redirect_track, redirect_track_ex;
 
-/* Can a Mac menu stand in for this one? */
-static BOOL menu_is_plain(HMENU menu, int depth) {
+/* Notes for the log, kept to a number that cannot fill it. */
+static LONG notes_left = 200;
+
+static BOOL may_note(void) {
+    return InterlockedDecrement(&notes_left) >= 0;
+}
+
+/* Why a Mac menu cannot stand in for this one, or NULL if it can. */
+static const char *menu_obstacle(HMENU menu, int depth) {
     MENUINFO style;
     int count, i;
 
@@ -34,11 +41,15 @@ static BOOL menu_is_plain(HMENU menu, int depth) {
     style.cbSize = sizeof(style);
     style.fMask = MIM_STYLE;
     if (GetMenuInfo(menu, &style) && (style.dwStyle & MNS_NOTIFYBYPOS)) {
-        return FALSE;
+        return "the program asks for an item's position, not its command";
     }
     count = GetMenuItemCount(menu);
-    if (count <= 0 || depth > 6) {
-        return FALSE;
+    if (count <= 0) {
+        /* A menu inside may be filled in only when it is about to show. */
+        return depth == 0 ? "it has no items" : NULL;
+    }
+    if (depth > 6) {
+        return "it is nested too deep";
     }
     for (i = 0; i < count; i++) {
         MENUITEMINFOW info;
@@ -46,20 +57,24 @@ static BOOL menu_is_plain(HMENU menu, int depth) {
         info.cbSize = sizeof(info);
         info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU;
         if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info)) {
-            return FALSE;
+            return "an item could not be read";
         }
-        if (info.fType & (MFT_OWNERDRAW | MFT_BITMAP)) {
-            return FALSE;
+        if (info.fType & MFT_OWNERDRAW) {
+            return "the program draws it itself";
+        }
+        if (info.fType & MFT_BITMAP) {
+            return "it is made of pictures";
         }
         if (info.hSubMenu != NULL) {
-            if (!menu_is_plain(info.hSubMenu, depth + 1)) {
-                return FALSE;
+            const char *inside = menu_obstacle(info.hSubMenu, depth + 1);
+            if (inside != NULL) {
+                return inside;
             }
         } else if (!(info.fType & MFT_SEPARATOR) && info.wID >= 0xF000 && info.wID <= 0xFFFF) {
-            return FALSE; /* Restore, Move, Size, Close: a window's system menu */
+            return "it is a window's system menu"; /* Restore, Move, Size, Close */
         }
     }
-    return TRUE;
+    return NULL;
 }
 
 /*
@@ -91,9 +106,16 @@ static BOOL show_as_mac_menu(HMENU menu, UINT flags, int x, int y, HWND owner, B
     struct shim_popup_begin begin;
     BOOL notify = (flags & TPM_NONOTIFY) == 0;
     UINT command = 0;
+    const char *obstacle;
 
-    if (shim_inside_original() || !shim_has_mac_half() || menu == NULL || owner == NULL || !IsWindow(owner) ||
-        !menu_is_plain(menu, 0)) {
+    if (shim_inside_original() || !shim_has_mac_half() || menu == NULL || owner == NULL || !IsWindow(owner)) {
+        return FALSE;
+    }
+    obstacle = menu_obstacle(menu, 0);
+    if (obstacle != NULL) {
+        if (may_note()) {
+            shim_log("a right-click menu keeps the Windows look: %s", obstacle);
+        }
         return FALSE;
     }
 
@@ -120,9 +142,19 @@ static BOOL show_as_mac_menu(HMENU menu, UINT flags, int x, int y, HWND owner, B
         begin.flags |= SHIM_POPUP_VCENTER;
     }
 
-    if (stats.items == 0 || stats.without_text > 0 || text.data == NULL ||
-        shim_unix_call(SHIM_CALL_POPUP_BEGIN, &begin) != 0 || begin.token == 0) {
+    obstacle = NULL;
+    if (stats.items == 0 || text.data == NULL) {
+        obstacle = "nothing in it could be read";
+    } else if (stats.without_text > 0) {
+        obstacle = "it has items without text";
+    } else if (shim_unix_call(SHIM_CALL_POPUP_BEGIN, &begin) != 0 || begin.token == 0) {
+        obstacle = "the Mac half did not take it";
+    }
+    if (obstacle != NULL) {
         /* Not after all. Wine's menu will tell the program about itself once more, which does no harm. */
+        if (may_note()) {
+            shim_log("a right-click menu keeps the Windows look: %s (%u items)", obstacle, stats.items);
+        }
         shim_text_free(&text);
         if (notify) {
             SendMessageW(owner, WM_EXITMENULOOP, TRUE, 0);
@@ -151,6 +183,10 @@ static BOOL show_as_mac_menu(HMENU menu, UINT flags, int x, int y, HWND owner, B
     shim_text_free(&text);
     if (notify) {
         SendMessageW(owner, WM_EXITMENULOOP, TRUE, 0);
+    }
+    if (may_note()) {
+        shim_log("a right-click menu was shown as a Mac menu: %u items, flags %04x, command %u %s", stats.items, flags,
+                 command, command == 0 ? "(nothing chosen)" : (flags & TPM_RETURNCMD) ? "handed back" : "posted");
     }
 
     if (flags & TPM_RETURNCMD) {

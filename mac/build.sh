@@ -134,7 +134,7 @@ test -d "$PE_LIB"
 mkdir -p "$RES/shim"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -shared -static-libgcc \
     -o "$WORK/auditionm.dll" "$ROOT/shim/win/shim.c" "$ROOT/shim/win/menutext.c" "$ROOT/shim/win/redirect.c" \
-    "$ROOT/shim/win/openfile.c" "$ROOT/shim/win/popup.c" -luser32 -lgdi32
+    "$ROOT/shim/win/openfile.c" "$ROOT/shim/win/popup.c" "$ROOT/shim/win/arrivals.c" -luser32 -lgdi32
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -municode -mwindows -static-libgcc \
     -o "$RES/shim/auditionm-start.exe" "$ROOT/shim/win/start.c"
 clang -O2 -Wall -Wextra -fobjc-arc -arch x86_64 -mmacosx-version-min=10.15 -dynamiclib \
@@ -188,6 +188,39 @@ if [ -d "$SRC/AppIcon.icon" ] && xcrun --find actool >/dev/null 2>&1; then
     fi
 else
     echo "    no layered icon source or no actool; using the single-picture icon only"
+fi
+# A release must carry the layered icon. Building one on a machine whose Xcode
+# cannot make it (before Xcode 26) would quietly ship the plain picture.
+if [ "${REQUIRE_LAYERED_ICON:-0}" = "1" ] && [ "$DYNAMIC_ICON" != "1" ]; then
+    echo "error: this build must carry the layered icon, and this machine's Xcode could not make it" >&2
+    exit 1
+fi
+
+# Pictures of every look, drawn by Apple's own icon tool, for a person to
+# check: what the Dock will show in light, dark, clear and tinted. The tool has
+# been asked in two ways over its versions; try both. Never a reason to fail.
+ICTOOL="$(dirname "$(xcode-select -p 2>/dev/null || echo /nowhere/Developer)")/Applications/Icon Composer.app/Contents/Executables/ictool"
+PREVIEWS="$WORK/icon-previews"
+rm -rf "$PREVIEWS"
+if [ -d "$SRC/AppIcon.icon" ] && [ -x "$ICTOOL" ]; then
+    mkdir -p "$PREVIEWS"
+    : >"$WORK/ictool.log"
+    for look in Default Dark ClearLight ClearDark TintedLight TintedDark; do
+        old_name="$look"
+        [ "$look" = "Default" ] && old_name="Light"
+        perl -e 'alarm 40; exec @ARGV' "$ICTOOL" "$SRC/AppIcon.icon" --export-image --output-file "$PREVIEWS/$look.png" \
+            --platform macOS --rendition "$look" --width 256 --height 256 --scale 2 >>"$WORK/ictool.log" 2>&1 ||
+            perl -e 'alarm 40; exec @ARGV' "$ICTOOL" "$SRC/AppIcon.icon" --export-preview macOS "$old_name" 256 256 2 \
+                "$PREVIEWS/$look.png" >>"$WORK/ictool.log" 2>&1 || true
+    done
+    echo "    looks drawn by Apple's icon tool: $(ls "$PREVIEWS" 2>/dev/null | tr '\n' ' ')"
+    if [ -z "$(ls "$PREVIEWS" 2>/dev/null)" ]; then
+        echo "    the icon tool drew nothing; what it said:"
+        head -n 12 "$WORK/ictool.log" | sed 's/^/      /'
+        perl -e 'alarm 20; exec @ARGV' "$ICTOOL" --help 2>&1 | head -n 40 | sed 's/^/      help: /' || true
+    fi
+else
+    echo "    (this Xcode has no icon tool; no pictures of the looks)"
 fi
 
 if [ -f "$ICON_OUT/AppIcon.icns" ]; then

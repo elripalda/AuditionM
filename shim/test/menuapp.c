@@ -12,14 +12,19 @@
  *
  *   MENUAPP_PLUGINS   how many entries the plugin list gets (default 1200)
  *   MENUAPP_SECONDS   quit by itself after this long (default 60)
- *   MENUAPP_HIDDEN    1 = never show the window (tests on a developer's PC)
+ *   MENUAPP_HIDDEN    1 = never show the window (tests on a developer's PC);
+ *                     2 = show it, but far off the screen and without a
+ *                     taskbar button, for tests that need a shown window
  *   MENUAPP_LOAD_SHIM path of auditionm.dll to load directly, instead of
  *                     being started through auditionm-start.exe
+ *
+ * Like Audition, it takes files dropped on its window.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <commdlg.h>
+#include <shellapi.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -248,6 +253,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             return 0;
         }
 
+        case WM_DROPFILES: {
+            HDROP drop = (HDROP)wparam;
+            char name[MAX_PATH];
+            UINT count = DragQueryFileA(drop, 0xFFFFFFFF, NULL, 0);
+            name[0] = 0;
+            DragQueryFileA(drop, 0, name, sizeof(name));
+            note("DROP count=%u first=%s", count, name);
+            DragFinish(drop);
+            return 0;
+        }
+
         case WM_TIMER:
             if (wparam == TIMER_LAYOUT) {
                 KillTimer(hwnd, TIMER_LAYOUT);
@@ -307,17 +323,21 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     wc.lpszClassName = "AuditionMMenuTest";
     RegisterClassA(&wc);
 
-    hwnd = CreateWindowExA(0, wc.lpszClassName, "Menu Test", WS_OVERLAPPEDWINDOW, 120, 120, 720, 420, NULL,
+    hwnd = CreateWindowExA(hidden == 2 ? WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE : 0, wc.lpszClassName, "Menu Test",
+                           WS_OVERLAPPEDWINDOW, hidden == 2 ? -30000 : 120, hidden == 2 ? -30000 : 120, 720, 420, NULL,
                            build_menu(env_number("MENUAPP_PLUGINS", 1200)), instance, NULL);
     if (hwnd == NULL) {
         note("FAILED to create the window");
         return 1;
     }
+    DragAcceptFiles(hwnd, TRUE);
     note("START");
     note("ARGUMENTS %s", command_line);
     SetTimer(hwnd, TIMER_LAYOUT, 3000, NULL);
     SetTimer(hwnd, TIMER_QUIT, (UINT)env_number("MENUAPP_SECONDS", 60) * 1000, NULL);
-    if (!hidden) {
+    if (hidden == 2) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    } else if (!hidden) {
         ShowWindow(hwnd, show);
         UpdateWindow(hwnd);
     }

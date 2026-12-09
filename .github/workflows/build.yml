@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "GitHub machine type. Try another Apple silicon label (macos-15) if macos-latest has no capacity. Intel runners do not work: Wine setup hangs there."
-        default: macos-latest
+        description: "GitHub machine type. macos-26 has the Xcode that makes the layered icon; an older Apple silicon label (macos-15) builds with the plain icon. Intel runners do not work: Wine setup hangs there."
+        default: macos-26
         type: string
       tests:
         description: "Which tests to run: all, or shim for only the in-app shim test (quicker while working on it)."
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -36,6 +36,8 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            # A release without the layered icon is not a release.
+            echo "REQUIRE_LAYERED_ICON=1" >> "$GITHUB_ENV"
           else
             echo "VERSION=0.1.0" >> "$GITHUB_ENV"
           fi
@@ -43,6 +45,14 @@ jobs:
 
       - name: Build the app
         run: bash mac/build.sh
+
+      - name: Upload pictures of the icon's looks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: icon-previews
+          path: build/icon-previews
+          if-no-files-found: ignore
 
       - name: Smoke test
         if: ${{ github.event.inputs.tests != 'shim' }}

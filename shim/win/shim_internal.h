@@ -50,8 +50,16 @@ BOOL shim_inside_original(void); /* this thread is between a begin and its end *
 
 /* openfile.c */
 void open_file_install(void);
+BOOL open_file_answers(void);                /* the program's requests for a file to open come to us */
+void open_file_hand_next(const WCHAR *path); /* answer the next such request with this file, no file window */
+BOOL open_file_hand_pending(void);           /* that answer has not been asked for yet */
+void open_file_hand_cancel(void);
 
 /* popup.c */
 void popup_install(void);
+
+/* arrivals.c: files handed over from outside, such as a sound double-clicked in Finder */
+void arrivals_install(void);
+void arrivals_tick(HWND main_window, DWORD attached_at); /* from the shim's own thread, every tick */
 
 #endif

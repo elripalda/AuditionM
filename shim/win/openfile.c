@@ -34,6 +34,87 @@ static struct shim_redirect redirect_a, redirect_w;
 static to_dos_t to_dos_path;
 static to_unix_t to_unix_path;
 
+/*
+ * A file handed over from outside (see arrivals.c). The next time the program
+ * asks for a file to open, this is the answer, and no file window shows. Set
+ * on the shim's thread, taken on the program's.
+ */
+#define HANDED_MS 6000 /* how long such an answer stays good */
+
+static CRITICAL_SECTION handed_lock;
+static BOOL handed_ready;
+static WCHAR *handed_path;
+static DWORD handed_at;
+
+BOOL open_file_answers(void) {
+    return handed_ready && redirect_a.active && redirect_w.active;
+}
+
+void open_file_hand_next(const WCHAR *path) {
+    SIZE_T bytes = ((SIZE_T)lstrlenW(path) + 1) * sizeof(WCHAR);
+    WCHAR *copy;
+
+    if (!handed_ready) {
+        return;
+    }
+    copy = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (copy == NULL) {
+        return;
+    }
+    memcpy(copy, path, bytes);
+    EnterCriticalSection(&handed_lock);
+    if (handed_path != NULL) {
+        HeapFree(GetProcessHeap(), 0, handed_path);
+    }
+    handed_path = copy;
+    handed_at = GetTickCount();
+    LeaveCriticalSection(&handed_lock);
+}
+
+BOOL open_file_hand_pending(void) {
+    BOOL pending;
+
+    if (!handed_ready) {
+        return FALSE;
+    }
+    EnterCriticalSection(&handed_lock);
+    pending = handed_path != NULL;
+    LeaveCriticalSection(&handed_lock);
+    return pending;
+}
+
+void open_file_hand_cancel(void) {
+    if (!handed_ready) {
+        return;
+    }
+    EnterCriticalSection(&handed_lock);
+    if (handed_path != NULL) {
+        HeapFree(GetProcessHeap(), 0, handed_path);
+        handed_path = NULL;
+    }
+    LeaveCriticalSection(&handed_lock);
+}
+
+/* The handed-over file, if a fresh one is waiting. The caller frees it. */
+static WCHAR *take_handed(void) {
+    WCHAR *path = NULL;
+
+    if (!handed_ready) {
+        return NULL;
+    }
+    EnterCriticalSection(&handed_lock);
+    if (handed_path != NULL) {
+        if (GetTickCount() - handed_at <= HANDED_MS) {
+            path = handed_path;
+        } else {
+            HeapFree(GetProcessHeap(), 0, handed_path);
+        }
+        handed_path = NULL;
+    }
+    LeaveCriticalSection(&handed_lock);
+    return path;
+}
+
 /* Runs Wine's own function, the Windows file window. */
 static BOOL call_original(struct shim_redirect *redirect, void *ofn) {
     BOOL result;
@@ -188,15 +269,26 @@ static void add_folder(struct text *t, const OPENFILENAMEW *ofn, BOOL unicode) {
     HeapFree(GetProcessHeap(), 0, folder);
 }
 
-static void build_request(struct text *t, const OPENFILENAMEW *ofn, BOOL unicode) {
+/*
+ * Several files at once only in the form programs have used since Windows 95.
+ * The older form lists short names separated by spaces; a program still
+ * asking that way gets to choose one file at a time.
+ */
+static BOOL wants_several(const OPENFILENAMEW *ofn) {
+    return (ofn->Flags & OFN_ALLOWMULTISELECT) && (ofn->Flags & OFN_EXPLORER);
+}
+
+/* Returns the number of file types the program offers. */
+static int build_request(struct text *t, const OPENFILENAMEW *ofn, BOOL unicode) {
     char line[64];
     const void *filter = ofn->lpstrFilter;
+    int types = 0;
 
     if (!is_empty(ofn->lpstrTitle, unicode)) {
         add_setting(t, "title", ofn->lpstrTitle, unicode);
     }
     add_folder(t, ofn, unicode);
-    snprintf(line, sizeof(line), "multiple\t%d\nindex\t%lu\n", (ofn->Flags & OFN_ALLOWMULTISELECT) ? 1 : 0,
+    snprintf(line, sizeof(line), "multiple\t%d\nindex\t%lu\n", wants_several(ofn) ? 1 : 0,
              (unsigned long)(ofn->nFilterIndex ? ofn->nFilterIndex : 1));
     text_add(t, line);
 
@@ -215,6 +307,7 @@ static void build_request(struct text *t, const OPENFILENAMEW *ofn, BOOL unicode
             text_add(t, "\t");
             text_add_wide(t, wide_patterns);
             text_add(t, "\n");
+            types++;
         }
         if (name) {
             HeapFree(GetProcessHeap(), 0, name);
@@ -224,6 +317,7 @@ static void build_request(struct text *t, const OPENFILENAMEW *ofn, BOOL unicode
         }
         filter = next_string(patterns, unicode);
     }
+    return types;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -370,29 +464,14 @@ static void put_end(void *buffer, int index, BOOL unicode) {
 }
 
 /*
- * Fills in what GetOpenFileName fills in. One file: its full path. Several:
- * their folder, then each name, each ended by a zero, and one more zero.
+ * Fills in what GetOpenFileName fills in, from Windows paths. One file: its
+ * full path. Several: their folder, then each name, each ended by a zero, and
+ * one more zero.
  */
-static BOOL give_answer(OPENFILENAMEW *ofn, BOOL unicode, char *answer, DWORD filter_index) {
-    WCHAR *paths[MAX_CHOSEN];
-    int count = 0, i, used, capacity = (int)ofn->nMaxFile;
+static BOOL give_paths(OPENFILENAMEW *ofn, BOOL unicode, WCHAR **paths, int count, DWORD filter_index) {
+    int i, used, capacity = (int)ofn->nMaxFile;
     void *buffer = ofn->lpstrFile;
-    char *line = answer;
     BOOL ok = FALSE;
-
-    while (line != NULL && *line && count < MAX_CHOSEN) {
-        char *end = strchr(line, '\n');
-        if (end) {
-            *end = 0;
-        }
-        if (*line && (paths[count] = windows_path(line)) != NULL) {
-            count++;
-        }
-        line = end ? end + 1 : NULL;
-    }
-    if (count == 0) {
-        return FALSE;
-    }
 
     if (count == 1) {
         used = put_string(buffer, capacity - 1, paths[0], unicode);
@@ -460,6 +539,31 @@ static BOOL give_answer(OPENFILENAMEW *ofn, BOOL unicode, char *answer, DWORD fi
     if (ok && filter_index > 0) {
         ofn->nFilterIndex = filter_index;
     }
+    return ok;
+}
+
+/* The same from the Mac half's answer: Mac paths, one per line. */
+static BOOL give_answer(OPENFILENAMEW *ofn, BOOL unicode, char *answer, DWORD filter_index, int *chosen) {
+    WCHAR *paths[MAX_CHOSEN];
+    int count = 0, i;
+    char *line = answer;
+    BOOL ok;
+
+    while (line != NULL && *line && count < MAX_CHOSEN) {
+        char *end = strchr(line, '\n');
+        if (end) {
+            *end = 0;
+        }
+        if (*line && (paths[count] = windows_path(line)) != NULL) {
+            count++;
+        }
+        line = end ? end + 1 : NULL;
+    }
+    *chosen = count;
+    if (count == 0) {
+        return FALSE;
+    }
+    ok = give_paths(ofn, unicode, paths, count, filter_index);
     for (i = 0; i < count; i++) {
         HeapFree(GetProcessHeap(), 0, paths[i]);
     }
@@ -477,23 +581,46 @@ static BOOL choose_file(void *ofn_any, BOOL unicode) {
     struct text request = {NULL, 0, 0}, answer = {NULL, 0, 0};
     DWORD filter_index = 0;
     BOOL result = FALSE;
-    int state;
+    int state, types, chosen = 0;
+    BOOL usable = !shim_inside_original() && ofn != NULL && ofn->lStructSize >= 76 && ofn->lpstrFile != NULL &&
+                  ofn->nMaxFile >= 4;
 
-    if (shim_inside_original() || ofn == NULL || ofn->lStructSize < 76 || ofn->lpstrFile == NULL ||
-        ofn->nMaxFile < 4 || !shim_has_mac_half() || (GetAsyncKeyState(VK_MENU) & 0x8000)) {
+    /* A file handed over from outside is the answer; nobody is asked. */
+    if (usable) {
+        WCHAR *handed = take_handed();
+        if (handed != NULL) {
+            result = give_paths(ofn, unicode, &handed, 1, 0);
+            shim_log(result ? "file window: answered with the file handed over from outside"
+                            : "file window: the file handed over from outside did not fit what the program made room for");
+            HeapFree(GetProcessHeap(), 0, handed);
+            return result;
+        }
+    }
+
+    if (!usable || !shim_has_mac_half() || (GetAsyncKeyState(VK_MENU) & 0x8000)) {
         return call_original(original, ofn_any);
     }
 
-    build_request(&request, ofn, unicode);
+    types = build_request(&request, ofn, unicode);
+    /* For problem reports: how the program asked. Never which folder or files. */
+    shim_log("file window asked for: flags %08lx, %d file types, room for %lu characters%s%s%s",
+             (unsigned long)ofn->Flags, types, (unsigned long)ofn->nMaxFile,
+             (ofn->Flags & OFN_ENABLEHOOK) ? ", the program watches its own file window" : "",
+             (ofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE)) ? ", with controls of its own" : "",
+             (ofn->Flags & OFN_ALLOWMULTISELECT) && !wants_several(ofn) ? ", several files the old way (one at a time here)" : "");
     state = request.data ? run_mac_window(&request, ofn->hwndOwner, &answer, &filter_index) : -1;
     if (state < 0) {
         shim_log("the Mac file window is not available; using the Windows one");
         result = call_original(original, ofn_any);
     } else if (state == SHIM_OPEN_CHOSEN) {
-        result = give_answer(ofn, unicode, answer.data, filter_index);
-        if (!result) {
-            shim_log("the chosen files did not fit what the program made room for");
+        result = give_answer(ofn, unicode, answer.data, filter_index, &chosen);
+        if (result) {
+            shim_log("file window: %d chosen, file type %lu", chosen, (unsigned long)ofn->nFilterIndex);
+        } else {
+            shim_log("file window: the %d chosen did not fit what the program made room for", chosen);
         }
+    } else {
+        shim_log("file window: nothing chosen");
     }
     text_free(&request);
     text_free(&answer);
@@ -512,6 +639,10 @@ void open_file_install(void) {
     HMODULE kernel = GetModuleHandleA("kernel32.dll");
     HMODULE dialogs;
 
+    if (!handed_ready) {
+        InitializeCriticalSection(&handed_lock);
+        handed_ready = TRUE;
+    }
     if (!shim_redirect_available() || shim_env_is_set("AUDITIONM_CLASSIC_OPEN")) {
         return;
     }
