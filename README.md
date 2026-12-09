@@ -56,7 +56,8 @@ copy and your serial number.**
 
 ### 2. Get the app
 
-Download `AuditionM-mac-<version>.zip` from the Releases page, unzip it, and
+There is no public release yet; the first one is being prepared. Once it is
+out: download `AuditionM-mac-<version>.zip` from the Releases page, unzip it, and
 drag **AuditionM** into Applications.
 
 ### 3. Allow it to open (once per download)
@@ -133,8 +134,8 @@ bash mac/ci-smoke-test.sh "dist/AuditionM.app"
 bash bridge/ci-bridge-test.sh "dist/AuditionM.app"
 ```
 
-GitHub Actions does the same on every push to `main` and publishes a release
-for every tag that starts with `v`.
+GitHub Actions does the same on every push to `main` and prepares a draft
+release for every tag that starts with `v`.
 
 ## Layout
 

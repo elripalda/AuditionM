@@ -33,7 +33,7 @@ language and give numbered steps.
 | `mac/launcher.sh` | `Contents/Resources` | First-run setup of the Wine prefix, import of the transfer zip, keyboard and font settings, plugin stand-ins, log rotation, problem reports, then `exec`s Wine with `Audition.exe`. bash 3.2, stock macOS tools only. |
 | `mac/build.sh` | CI or a Mac | Downloads the pinned Wine build (URL and sha256 at the top), builds the bridge, assembles and ad-hoc signs the app, zips it. |
 | `mac/ci-smoke-test.sh`, `bridge/ci-bridge-test.sh` | CI | Test everything possible without Adobe files, using placeholder packages and Apple's own Audio Units. |
-| `.github/workflows/build.yml` | GitHub Actions | Builds and tests on every push to `main` and on manual runs; a tag starting with `v` also publishes a release. |
+| `.github/workflows/build.yml` | GitHub Actions | Builds and tests on every push to `main` and on manual runs; a tag starting with `v` also makes a draft release. |
 
 Wine engine: Gcenx `wine-stable-11.0_1-macos-x64` (Intel build, runs through
 Rosetta, handles 32-bit programs). A copy of the loader sits at
@@ -115,8 +115,13 @@ Learned from real use:
 
 ## Working conventions
 
-- `main` is the working branch. To release: tag the commit `vX.Y.Z` and push
-  the tag. CI builds, tests and publishes; a failing build publishes nothing.
+- `main` is the working branch. A tag `vX.Y.Z` makes CI build, test and create
+  a draft release, which only the owner can see and download (signed in to
+  GitHub). Nothing is public yet by the owner's choice: the first public
+  release is to be a deliberate one, published by the owner or on their word.
+  Earlier public test releases and their tags were removed.
+- GitHub allows 5000 API requests an hour. Watch builds sparingly (a request
+  or two every couple of minutes), or status checks stop working for an hour.
 - GitHub's Apple silicon runners are sometimes out of capacity ("job was not
   acquired by Runner"); rerun. Intel runners do not work: Wine setup hangs.
 - Every app change costs a user a 300 MB download and a reinstall. Batch
