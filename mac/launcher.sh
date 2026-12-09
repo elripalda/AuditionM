@@ -397,6 +397,22 @@ EOF
         grep -E 'err:|Unhandled|code=c00|EXCEPTION' "$LOG_DIR/wine.log" 2>/dev/null | tail -n 25 | cut -c1-200
         printf '\n=== Wine log: last lines ===\n'
         tail -n 12 "$LOG_DIR/wine.log" 2>/dev/null | cut -c1-200
+        # What the part inside Audition did (menus, file window, right-click
+        # menus, files from Finder). It never writes file names.
+        printf '\n=== Inside Audition (last run) ===\n'
+        tail -n 45 "$LOG_DIR/shim.log" 2>/dev/null | cut -c1-200
+        # Audition's menus by name, with how many items each holds. Items are
+        # named only where the app looks for a command by its name; recent
+        # files and plugin names stay out of this summary.
+        printf '\n=== Audition'"'"'s menus as read ===\n'
+        awk -F'\t' '
+            $1 == 0 { if (name != "") printf "  %s (%d)\n", name, count; name = $5; count = 0; next }
+            { count++ }
+            $1 == 1 && $5 ~ /^(Open\.\.\.|Open As\.\.\.|Open Session\.\.\.|Import\.\.\.|Refresh Effects List|Settings\.\.\.|Preferences\.\.\.|Exit|Quit)$/ {
+                found = found "      has: " $5 " (in " name ")\n"
+            }
+            END { if (name != "") printf "  %s (%d)\n", name, count; printf "%s", found }
+        ' "$LOG_DIR/menu.log" 2>/dev/null | head -n 60
     } >"$summary"
 
     (cd "$work" && /usr/bin/zip -qr "$out_dir/$name.zip" "$name")
