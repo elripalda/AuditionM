@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 
 #include "../shim_protocol.h"
@@ -41,6 +42,9 @@ typedef NTSTATUS (*unixlib_entry_t)(void *args);
 
 /* How long the Mac waits, when a menu is clicked, for the program to bring its items up to date. */
 #define MENU_ANSWER_MS 90
+
+/* A menu with at least this many Mac plugins in it is sorted into one submenu per maker. */
+#define GROUP_AT_LEAST 24
 
 static void mac_log(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void mac_log(NSString *format, ...) {
@@ -120,6 +124,8 @@ static char kMineKey;   /* on a menu item: made by this file from the program's 
 static char kHandleKey; /* on a menu: the Windows handle of the menu it mirrors */
 static char kIndexKey;  /* on a menu: its place in its parent, as Windows counts */
 static char kExtrasKey; /* on a menu: Mac-only items have been added */
+static char kShortcutKey;   /* on a menu item: the key of its shortcut, shown while its menu is open */
+static char kModifiersKey;  /* on a menu item: that shortcut's modifier keys */
 
 static BOOL isMine(NSMenuItem *item) {
     return objc_getAssociatedObject(item, &kMineKey) != nil;
@@ -132,6 +138,12 @@ static BOOL isMine(NSMenuItem *item) {
 @property(nonatomic) BOOL hasProgramMenu;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSColor *> *tints;
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) NSDictionary<NSString *, NSString *> *pluginMakers;
+@property(nonatomic) time_t pluginMakersStamp;
+@property(nonatomic, copy) NSString *lastGrouping;
+@property(nonatomic, strong) NSImage *appIcon;
+@property(nonatomic) BOOL iconMissing;
+@property(nonatomic, strong) NSHashTable<NSMenu *> *openMenus;
 + (AMShim *)shared;
 - (void)start;
 - (void)applyPending;
@@ -146,6 +158,7 @@ static BOOL isMine(NSMenuItem *item) {
     dispatch_once(&once, ^{
       shim = [[AMShim alloc] init];
       shim.tints = [NSMutableDictionary dictionary];
+      shim.openMenus = [NSHashTable weakObjectsHashTable];
       shim.tintTitleBars = YES;
     });
     return shim;
@@ -167,6 +180,30 @@ static BOOL isMine(NSMenuItem *item) {
     (void)timer;
     [self applyPending];
     [self applyTints];
+    [self applyIcon];
+}
+
+/*
+ * The Mac driver gives the running program the icon stored in the Windows
+ * program file. Show the app's own icon in the Dock and the app switcher
+ * instead, and put it back whenever the driver sets its own again.
+ */
+- (void)applyIcon {
+    if (self.appIcon == nil) {
+        const char *path = getenv("AUDITIONM_ICON");
+        if (path == NULL || self.iconMissing) {
+            return;
+        }
+        self.appIcon = [[NSImage alloc] initWithContentsOfFile:@(path)];
+        if (self.appIcon == nil) {
+            self.iconMissing = YES;
+            mac_log(@"the app icon could not be read");
+            return;
+        }
+    }
+    if ([NSApp activationPolicy] == NSApplicationActivationPolicyRegular && NSApp.applicationIconImage != self.appIcon) {
+        NSApp.applicationIconImage = self.appIcon;
+    }
 }
 
 /* ---- menu text -> tree ------------------------------------------------- */
@@ -197,6 +234,91 @@ static BOOL isMine(NSMenuItem *item) {
         [levels addObject:node.children];
     }
     return top;
+}
+
+/* ---- plugins sorted by maker --------------------------------------------- */
+
+/* The launcher writes one line per Mac plugin it offers the program: name <TAB> maker. */
+- (void)loadPluginMakers {
+    const char *path = getenv("AUDITIONM_PLUGIN_GROUPS");
+    struct stat info;
+
+    if (path == NULL || stat(path, &info) != 0) {
+        self.pluginMakers = nil;
+        return;
+    }
+    if (self.pluginMakers != nil && info.st_mtime == self.pluginMakersStamp) {
+        return;
+    }
+    NSString *text = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:NULL];
+    NSMutableDictionary<NSString *, NSString *> *makers = [NSMutableDictionary dictionary];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *fields = [line componentsSeparatedByString:@"\t"];
+        if (fields.count >= 2 && fields[0].length > 0 && fields[1].length > 0 && makers[fields[0]] == nil) {
+            makers[fields[0]] = fields[1];
+        }
+    }
+    self.pluginMakers = makers;
+    self.pluginMakersStamp = info.st_mtime;
+    mac_log(@"plugin makers known for %lu names", (unsigned long)makers.count);
+}
+
+/*
+ * A program of 2004 lists every plugin in one long menu. Where a menu holds
+ * many of the Mac's plugins, they are shown as one submenu per maker instead,
+ * in the place of the first of them. Each item still sends its own command.
+ */
+- (void)groupPluginsIn:(NSMutableArray<AMNode *> *)items under:(NSString *)title {
+    for (AMNode *node in [items copy]) {
+        if (node.children.count > 0) {
+            [self groupPluginsIn:node.children under:node.title];
+        }
+    }
+    if (self.pluginMakers.count == 0) {
+        return;
+    }
+
+    NSMutableDictionary<NSString *, NSMutableArray<AMNode *> *> *byMaker = [NSMutableDictionary dictionary];
+    NSMutableArray<AMNode *> *result = [NSMutableArray array];
+    NSUInteger found = 0, place = NSNotFound;
+
+    for (AMNode *node in items) {
+        BOOL plain = (node.flags & (SHIM_ITEM_SEPARATOR | SHIM_ITEM_SUBMENU)) == 0;
+        NSString *maker = plain ? self.pluginMakers[node.title] : nil;
+        if (maker == nil) {
+            [result addObject:node];
+            continue;
+        }
+        if (place == NSNotFound) {
+            place = result.count;
+        }
+        if (byMaker[maker] == nil) {
+            byMaker[maker] = [NSMutableArray array];
+        }
+        [byMaker[maker] addObject:node];
+        found++;
+    }
+    if (found < GROUP_AT_LEAST) {
+        return;
+    }
+
+    NSArray<NSString *> *names = [byMaker.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSUInteger at = place;
+    for (NSString *name in names) {
+        AMNode *group = [[AMNode alloc] init];
+        group.flags = SHIM_ITEM_SUBMENU;
+        group.title = name;
+        group.shortcut = @"";
+        group.children = byMaker[name];
+        [result insertObject:group atIndex:at++];
+    }
+    [items setArray:result];
+
+    NSString *summary = [NSString stringWithFormat:@"%@: %lu plugins sorted into %lu makers", title, (unsigned long)found, (unsigned long)names.count];
+    if (![summary isEqualToString:self.lastGrouping]) {
+        self.lastGrouping = summary;
+        mac_log(@"%@", summary);
+    }
 }
 
 /* ---- tree -> menu bar -------------------------------------------------- */
@@ -299,11 +421,46 @@ static BOOL isMine(NSMenuItem *item) {
             modifiers = 0;
         }
     }
+    objc_setAssociatedObject(item, &kShortcutKey, key, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(item, &kModifiersKey, @(modifiers), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [self shortcutOnItem:item shown:[self.openMenus containsObject:item.menu]];
+}
+
+/*
+ * An item only carries its shortcut while its menu is on screen. A menu item
+ * with a shortcut takes that key press for itself whenever it is pressed, and
+ * the press must reach the program instead, which handles its own shortcuts.
+ */
+- (void)shortcutOnItem:(NSMenuItem *)item shown:(BOOL)shown {
+    NSString *key = shown ? objc_getAssociatedObject(item, &kShortcutKey) : nil;
+    NSNumber *modifiers = objc_getAssociatedObject(item, &kModifiersKey);
+
+    if (key == nil) {
+        key = @"";
+    }
     if (![item.keyEquivalent isEqualToString:key]) {
         item.keyEquivalent = key;
     }
-    if (item.keyEquivalentModifierMask != modifiers) {
-        item.keyEquivalentModifierMask = modifiers;
+    if (key.length > 0 && item.keyEquivalentModifierMask != modifiers.unsignedIntegerValue) {
+        item.keyEquivalentModifierMask = modifiers.unsignedIntegerValue;
+    }
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+    [self.openMenus addObject:menu];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (isMine(item) && !item.isSeparatorItem && item.submenu == nil) {
+            [self shortcutOnItem:item shown:YES];
+        }
+    }
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    [self.openMenus removeObject:menu];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (isMine(item) && !item.isSeparatorItem && item.submenu == nil) {
+            [self shortcutOnItem:item shown:NO];
+        }
     }
 }
 
@@ -468,7 +625,9 @@ static BOOL isMine(NSMenuItem *item) {
         return;
     }
 
-    NSArray<AMNode *> *nodes = text != nil ? [self parse:text] : @[];
+    NSMutableArray<AMNode *> *nodes = text != nil ? [[self parse:text] mutableCopy] : [NSMutableArray array];
+    [self loadPluginMakers];
+    [self groupPluginsIn:nodes under:@"menu bar"];
     self.syncing = YES;
     @try {
         [self syncMenu:mainMenu withNodes:nodes insertAt:1];
@@ -523,8 +682,8 @@ static BOOL isMine(NSMenuItem *item) {
     struct timespec deadline;
     uint32_t serial;
 
-    if (self.syncing || handle == nil) {
-        return;
+    if (self.syncing || handle == nil || handle.unsignedIntValue == 0) {
+        return; /* a maker's submenu is ours, not the program's: its parent was brought up to date */
     }
     pthread_mutex_lock(&menu_lock);
     serial = ++next_serial;

@@ -141,6 +141,12 @@ progress_stop() {
     fi
 }
 
+# Called while a long step runs, with how far it has got. The native setup
+# window shows it; without that window there is nothing to update.
+progress_update() {
+    :
+}
+
 fatal() {
     progress_stop
     alert "$1
@@ -522,14 +528,30 @@ describe_one() {
     fi
 }
 
-# Makes one stand-in VST per wanted effect Audio Unit on this Mac, in
+# Was this plugin looked at by the current version of the helper?
+info_current() {
+    [ -f "$1" ] && grep -Eq '^(layout=|unusable$)' "$1"
+}
+
+# Can Audition use this plugin? It asks every effect for stereo in and stereo
+# out, and files mono-only ones under "Unsupported". Many makers ship one
+# plugin again as a mono Audio Unit and as a mono-to-stereo one; listing those
+# copies would only make the list longer. $1 = what is known about the plugin.
+usable_layout() {
+    [ -f "$DATA_DIR/.all-plugin-variants" ] && return 0
+    ! grep -Eq '^layout=(mono|mono-to-stereo|other)$' "$1"
+}
+
+# Makes one stand-in VST per usable effect Audio Unit on this Mac, in
 # Audition's vstplugins folder. Prints the number of stand-ins.
 #   auto    only when the Mac's plugins, the chosen makers or this app changed
 #   relist  rebuild the folder from what is already known about each plugin
 #   rescan  forget what is known and look at every plugin again
 generate_standins() {
     local mode="${1:-auto}" list="$DATA_DIR/au-list.txt" fresh="$DATA_DIR/au-list.new" cache="$DATA_DIR/au-cache"
-    local type subtype manufacturer name info base target n count=0 total wanted=0 signature pids=""
+    local groups="$DATA_DIR/plugin-groups.txt"
+    local type subtype manufacturer name info base target shown maker n=0 count=0 total wanted=0 looked=0 skipped=0
+    local signature pids=""
 
     if ! "$BRIDGE_HOST" --list >"$fresh" 2>>"$LOG_DIR/bridge.log"; then
         log "bridge: could not list the Mac's plugins"
@@ -538,13 +560,9 @@ generate_standins() {
     fi
     total="$(wc -l <"$fresh" | tr -d ' ')"
 
-    # With a great many plugins, ask once which makers to show, before the slow part.
-    if [ ! -f "$MAKERS_FILE" ] && [ "$NONINTERACTIVE" != "1" ] && [ "$total" -gt 150 ]; then
-        choose_makers "$fresh" || : >"$MAKERS_FILE"
-    fi
-
     signature="$WRAPPER_VERSION $(cksum <"$fresh")"
     [ -f "$MAKERS_FILE" ] && signature="$signature $(cksum <"$MAKERS_FILE")"
+    [ -f "$DATA_DIR/.all-plugin-variants" ] && signature="$signature all-variants"
     if [ "$mode" = "auto" ] && [ -d "$VST_DIR" ] && [ "$(cat "$DATA_DIR/.bridge-signature" 2>/dev/null)" = "$signature" ]; then
         rm -f "$fresh"
         find "$VST_DIR" -name '*.dll' | wc -l | tr -d ' '
@@ -558,41 +576,51 @@ generate_standins() {
     while IFS=$'\t' read -r type subtype manufacturer name; do
         [ -n "$type" ] && [ -n "$subtype" ] && [ -n "$manufacturer" ] && [ -n "$name" ] || continue
         maker_selected "$(plugin_maker "$name")" || continue
-        [ -f "$cache/$type-$subtype-$manufacturer.txt" ] || wanted=$((wanted + 1))
+        info_current "$cache/$type-$subtype-$manufacturer.txt" || wanted=$((wanted + 1))
     done <"$fresh"
 
     if [ "$wanted" -gt 0 ]; then
         progress_start "Looking at $wanted audio plugins on this Mac.
 
 This happens once per plugin. With several hundred it can take a few minutes."
+        progress_update 0 "$wanted"
         # Four at a time. Wait only for these jobs, not for the progress window.
         while IFS=$'\t' read -r type subtype manufacturer name; do
             [ -n "$type" ] && [ -n "$subtype" ] && [ -n "$manufacturer" ] && [ -n "$name" ] || continue
             maker_selected "$(plugin_maker "$name")" || continue
             info="$cache/$type-$subtype-$manufacturer.txt"
-            [ -f "$info" ] && continue
+            info_current "$info" && continue
             describe_one "$type" "$subtype" "$manufacturer" "$name" "$info" &
             pids="$pids $!"
-            n=$((${n:-0} + 1))
+            n=$((n + 1))
             if [ "$n" -ge 4 ]; then
                 # shellcheck disable=SC2086
                 wait $pids
                 pids=""
+                looked=$((looked + n))
                 n=0
+                progress_update "$looked" "$wanted"
             fi
         done <"$fresh"
         # shellcheck disable=SC2086
         [ -n "$pids" ] && wait $pids
+        progress_update "$wanted" "$wanted"
         progress_stop
     fi
 
     rm -rf "$VST_DIR"
     mkdir -p "$VST_DIR"
+    : >"$groups.new"
     while IFS=$'\t' read -r type subtype manufacturer name; do
         [ -n "$type" ] && [ -n "$subtype" ] && [ -n "$manufacturer" ] && [ -n "$name" ] || continue
-        maker_selected "$(plugin_maker "$name")" || continue
+        maker="$(plugin_maker "$name")"
+        maker_selected "$maker" || continue
         info="$cache/$type-$subtype-$manufacturer.txt"
         [ -f "$info" ] && grep -q '^params=' "$info" || continue
+        if ! usable_layout "$info"; then
+            skipped=$((skipped + 1))
+            continue
+        fi
 
         base="$(plugin_file_name "$name")"
         target="$VST_DIR/$base"
@@ -602,17 +630,25 @@ This happens once per plugin. With several hundred it can take a few minutes."
             n=$((n + 1))
         done
         cp "$BRIDGE_DLL" "$target.dll"
+        shown="$(plugin_display_name "$name" | LC_ALL=C tr -c '[:print:]' '_' | cut -c1-31)"
         {
             printf 'type=%s\nsubtype=%s\nmanufacturer=%s\n' "$type" "$subtype" "$manufacturer"
-            printf 'name=%s\n' "$(plugin_display_name "$name" | LC_ALL=C tr -c '[:print:]' '_' | cut -c1-31)"
+            printf 'name=%s\n' "$shown"
             cat "$info"
         } >"$target.aubridge"
+        # Which maker each entry belongs to, under both names a host may show
+        # it by, so the Mac menu bar can sort the list by maker.
+        printf '%s\t%s\n' "$(basename "$target")" "$maker" >>"$groups.new"
+        if [ "$shown" != "$(basename "$target")" ]; then
+            printf '%s\t%s\n' "$shown" "$maker" >>"$groups.new"
+        fi
         count=$((count + 1))
     done <"$fresh"
 
+    mv "$groups.new" "$groups"
     mv "$fresh" "$list"
     printf '%s\n' "$signature" >"$DATA_DIR/.bridge-signature"
-    log "bridge: $count stand-in plugins in $VST_DIR (of $total on this Mac)"
+    log "bridge: $count stand-in plugins in $VST_DIR (of $total effect plugins on this Mac; $skipped left out as mono or mono-to-stereo copies)"
     printf '%s\n' "$count"
 }
 
@@ -932,6 +968,14 @@ prepare_shim() {
     # What the shim read from the program's menu bar, for problem reports.
     export AUDITIONM_MENU_DUMP="$(to_z "$LOG_DIR/menu.log")"
     export AUDITIONM_VERSION="$WRAPPER_VERSION"
+    # The app's own icon for the Dock, in place of the one inside the Windows program.
+    if [ -f "$RES/AppIcon.icns" ] && [ ! -f "$DATA_DIR/.program-icon" ]; then
+        export AUDITIONM_ICON="$RES/AppIcon.icns"
+    fi
+    # Which maker each Mac plugin belongs to, for sorting the plugin list by maker.
+    if [ -s "$DATA_DIR/plugin-groups.txt" ] && [ ! -f "$DATA_DIR/.flat-plugin-list" ]; then
+        export AUDITIONM_PLUGIN_GROUPS="$DATA_DIR/plugin-groups.txt"
+    fi
     if [ -f "$DATA_DIR/.keep-window-menu" ]; then
         export AUDITIONM_KEEP_WINDOW_MENU=1
     fi

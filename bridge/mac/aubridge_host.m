@@ -870,6 +870,11 @@ static int describe_unit(OSType type, OSType subtype, OSType manufacturer) {
         noErr)
         params = size / (UInt32)sizeof(AudioUnitParameterID);
 
+    /* Which channel layouts it can run. Many makers ship one plugin as several
+       Audio Units (mono, mono to stereo, stereo); the launcher keeps the ones
+       that can take stereo in and give stereo out, which is what Audition
+       asks of an effect. A plugin that names no layouts takes any. */
+    const char *layout = "stereo";
     size = 0;
     if (AudioUnitGetPropertyInfo(unit, kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, &size,
                                  NULL) == noErr &&
@@ -877,20 +882,30 @@ static int describe_unit(OSType type, OSType subtype, OSType manufacturer) {
         AUChannelInfo *info = malloc(size);
         if (info && AudioUnitGetProperty(unit, kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, info,
                                          &size) == noErr) {
-            BOOL stereo = NO, mono = NO;
+            BOOL stereo = NO, mono = NO, widening = NO;
             for (UInt32 i = 0; i < size / sizeof(AUChannelInfo); i++) {
                 SInt16 in = info[i].inChannels, out = info[i].outChannels;
                 if ((in == 2 || in < 0) && (out == 2 || out < 0)) stereo = YES;
                 if (in == 1 && out == 1) mono = YES;
+                if (in == 1 && out == 2) widening = YES;
             }
-            if (!stereo && mono) channels = 1;
+            if (stereo) {
+                layout = "stereo";
+            } else if (mono) {
+                layout = "mono";
+                channels = 1;
+            } else if (widening) {
+                layout = "mono-to-stereo";
+            } else {
+                layout = "other";
+            }
         }
         free(info);
     }
 
     fflush(stdout);
-    dprintf(answer >= 0 ? answer : STDOUT_FILENO, "inputs=%u\noutputs=%u\nparams=%u\n", (unsigned)channels,
-            (unsigned)channels, (unsigned)params);
+    dprintf(answer >= 0 ? answer : STDOUT_FILENO, "inputs=%u\noutputs=%u\nparams=%u\nlayout=%s\n", (unsigned)channels,
+            (unsigned)channels, (unsigned)params, layout);
     AudioComponentInstanceDispose(unit);
     return 0;
 }

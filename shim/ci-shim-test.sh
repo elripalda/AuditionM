@@ -147,12 +147,19 @@ AMP="$(ui 'get name of menu item 2 of menu "Effects" of menu bar item "Effects" 
 echo "    ampersand kept: $AMP"
 [ "$AMP" = "Rock & Roll Filter" ]
 
-echo "==> Shortcuts are shown beside the items"
+echo "==> Shortcuts are shown beside the items while a menu is open"
+ui 'click menu bar item "File" of menu bar 1' >/dev/null
+sleep 1
 KEY="$(ui 'get value of attribute "AXMenuItemCmdChar" of menu item "New" of menu "File" of menu bar item "File" of menu bar 1')"
 echo "    New shows: Command-$KEY"
+screencapture -x "$SHOTS/2-file-menu-open.png" || true
+perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+sleep 1
 [ "$KEY" = "N" ]
 
 echo "==> The program's own keyboard shortcut still reaches the program, once"
+ui 'set frontmost to true' >/dev/null || true
+sleep 1
 BEFORE="$(grep -c 'COMMAND id=101' "$T/app.log" || true)"
 perl -e 'alarm 30; exec @ARGV' osascript -e 'tell application "System Events" to keystroke "n" using command down' >/dev/null 2>&1 || true
 wait_for 'COMMAND id=101 source=1' "$T/app.log" 15
@@ -166,12 +173,14 @@ wait_for 'title bar colour 466074' "$T/run.log" 20
 grep 'title bar colour' "$T/run.log" | tail -n 2 | sed 's/^/    /'
 
 echo "==> Pictures for a person to check"
-ui 'click menu bar item "Effects" of menu bar 1' >/dev/null || true
+ui 'click menu bar item 2 of menu bar 1' >/dev/null || true
 sleep 1
-screencapture -x "$SHOTS/2-menu-open.png" || true
+screencapture -x "$SHOTS/3-app-menu-open.png" || true
 perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
 sleep 1
-screencapture -x "$SHOTS/3-window.png" || true
+
+echo "==> What macOS has registered for the program (for information)"
+lsappinfo list 2>/dev/null | grep -A3 '"AuditionM"' | cut -c1-170 | sed 's/^/    /' || true
 
 echo "==> Quit from the application menu closes the program in its own way"
 ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
@@ -183,7 +192,34 @@ echo "--- what the stand-in program saw ---"
 grep -v '^INITPOPUP' "$T/app.log" | tr -d '\r' | sed 's/^/    /'
 echo "    (menus announced to it: $(grep -c '^INITPOPUP' "$T/app.log" || true))"
 echo "--- Mac half ---"
-grep 'auditionm-shim(mac)' "$T/run.log" | tail -n 12 | cut -c1-200 | sed 's/^/    /' || true
+grep 'auditionm-shim(mac)' "$T/run.log" | grep -v 'menu bar shows' | tail -n 12 | cut -c1-200 | sed 's/^/    /' || true
+
+echo "==> A long plugin list sorted by maker"
+# What the launcher writes for real plugins: name <TAB> maker.
+awk 'BEGIN { for (i = 1; i <= 1200; i++) printf "Plugin %04d\t%s\n", i, (i <= 600 ? "Alpha Audio" : "Beta Sound") }' \
+    >"$T/data/plugin-groups.txt"
+WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
+: >"$T/app.log"
+MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=120 MENUAPP_PLUGINS=1200 \
+    "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run.log" 2>&1 &
+RUN_PID=$!
+wait_for '^LAYOUT' "$T/app.log" 60
+ui 'set frontmost to true' >/dev/null || true
+sleep 2
+VST='menu "VST" of menu item "VST" of menu "Effects" of menu bar item "Effects" of menu bar 1'
+MAKERS="$(ui "get name of every menu item of $VST")"
+echo "    Effects > VST now holds: $MAKERS"
+[ "$MAKERS" = "Alpha Audio, Beta Sound" ]
+COUNT="$(ui "get count of menu items of menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST")"
+echo "    plugins under Beta Sound: $COUNT"
+[ "$COUNT" = "600" ]
+ui "click menu item \"Plugin 0700\" of menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST" >/dev/null
+wait_for 'COMMAND id=1699 source=0' "$T/app.log" 15
+echo "    choosing Plugin 0700 under its maker sent the program its own command"
+grep 'sorted into' "$T/run.log" | tail -n 1 | cut -c1-160 | sed 's/^/    /' || true
+ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
+wait_for '^EXIT' "$T/app.log" 15
+wait "$RUN_PID" || true
 
 WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
 echo "In-app shim test passed."
