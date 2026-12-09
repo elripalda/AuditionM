@@ -1,0 +1,189 @@
+#!/bin/bash
+# Checks the in-app shim on a real Mac, with a small stand-in program in place
+# of Audition (shim/test/menuapp.c): the program's menus appear in the Mac
+# menu bar, choosing an item reaches the program, item states follow the
+# program, its own keyboard shortcut still works, the menu strip is gone from
+# its window and the title bar takes the window's colour.
+#
+# It drives the menu bar the way a person's assistive software would, through
+# System Events. Screenshots go to build/shim-shots for a human to look at.
+set -euo pipefail
+
+APP="${1:?usage: ci-shim-test.sh path/to/the built .app}"
+LAUNCH="$APP/Contents/MacOS/Audition15"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+SHOTS="${SHIM_SHOTS_DIR:-$ROOT/build/shim-shots}"
+T="$(mktemp -d)"
+mkdir -p "$SHOTS"
+
+export AUDITION15_NONINTERACTIVE=1
+export AUDITION15_DATA_DIR="$T/data"
+export AUDITION15_LOG_DIR="$T/logs"
+export WINEDEBUG=-all
+PREFIX="$T/data/prefix"
+WINESERVER="$APP/Contents/Resources/wine/bin/wineserver"
+
+# /private/var/x -> Z:\private\var\x  (Wine maps Z: to the Mac's root folder)
+to_z() {
+    printf 'Z:%s' "$(printf '%s' "$1" | tr '/' '\\')"
+}
+
+show_logs() {
+    echo "==> FAILED. What the pieces wrote:"
+    for f in "$T/app.log" "$T/run.log" "$T/logs/shim.log" "$T/logs/menu.log" "$T/logs/launcher.log"; do
+        [ -f "$f" ] || continue
+        echo "--- ${f#"$T"/}"
+        tail -n 60 "$f" | cut -c1-220 || true
+    done
+    screencapture -x "$SHOTS/failure.png" 2>/dev/null || true
+    WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
+}
+trap show_logs ERR
+
+# wait_for PATTERN FILE [SECONDS]
+wait_for() {
+    local tries=$((${3:-30} * 2))
+    while ! grep -q -- "$1" "$2" 2>/dev/null; do
+        tries=$((tries - 1))
+        [ "$tries" -gt 0 ] || return 1
+        sleep 0.5
+    done
+}
+
+# Runs one System Events instruction against the stand-in program's process.
+PROC='(first process whose name is "AuditionM" and background only is false)'
+ui() {
+    local out status=0
+    out="$(perl -e 'alarm 45; exec @ARGV' osascript -e "tell application \"System Events\" to tell $PROC to $1" 2>&1)" || status=$?
+    if [ "$status" != 0 ]; then
+        echo "    System Events answered ($status): $out" >&2
+    fi
+    printf '%s\n' "$out"
+    return "$status"
+}
+
+echo "==> Rosetta"
+if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+    softwareupdate --install-rosetta --agree-to-license
+fi
+
+echo "==> Stand-in program"
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -static-libgcc \
+    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32
+
+echo "==> Windows environment"
+"$LAUNCH" --no-launch
+test -f "$PREFIX/system.reg"
+# As on a real setup: the Command key sends Ctrl to the program.
+"$LAUNCH" --wine reg add 'HKCU\Software\Wine\Mac Driver' /v LeftCommandIsCtrl /d Y /f >/dev/null
+"$LAUNCH" --wine reg add 'HKCU\Software\Wine\Mac Driver' /v RightCommandIsCtrl /d Y /f >/dev/null
+WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
+
+echo "==> Start the stand-in program with the shim"
+: >"$T/app.log"
+MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
+    "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run.log" 2>&1 &
+RUN_PID=$!
+wait_for '^START' "$T/app.log" 60
+wait_for '^LAYOUT' "$T/app.log" 30
+grep -h 'auditionm-s' "$T/run.log" "$T/logs/shim.log" 2>/dev/null | sort -u | cut -c1-200 | sed 's/^/    /' || true
+
+echo "==> The shim is inside the program and reached its Mac half"
+grep -q 'shim loaded' "$T/run.log"
+grep -q 'Mac half version 1' "$T/logs/shim.log"
+grep -q 'main window .* attached' "$T/logs/shim.log"
+
+echo "==> The window no longer keeps room for a menu strip"
+LAYOUT="$(grep '^LAYOUT' "$T/app.log" | tail -n 1 | tr -d '\r')"
+echo "    $LAYOUT"
+CONTENT_TOP="$(sed -n 's/.*content_top=\([0-9-]*\).*/\1/p' <<<"$LAYOUT")"
+WITHOUT_MENU="$(sed -n 's/.*without_menu=\([0-9-]*\).*/\1/p' <<<"$LAYOUT")"
+[ -n "$CONTENT_TOP" ] && [ "$CONTENT_TOP" = "$WITHOUT_MENU" ]
+grep -q 'has_menu=1' <<<"$LAYOUT"
+
+echo "==> The program's menus are in the Mac menu bar"
+ui 'set frontmost to true' >/dev/null || true
+sleep 2
+BAR="$(ui 'get name of every menu bar item of menu bar 1')"
+echo "    $BAR"
+for name in File Edit Effects Help; do
+    grep -q "$name" <<<"$BAR"
+done
+screencapture -x "$SHOTS/1-menu-bar.png" || true
+
+echo "==> Item states come from the program"
+STATE="$(ui 'get enabled of menu item "Undo" of menu "Edit" of menu bar item "Edit" of menu bar 1')"
+echo "    Undo enabled before New: $STATE"
+[ "$STATE" = "false" ]
+
+echo "==> Choosing a Mac menu item reaches the program"
+ui 'click menu item "New" of menu "File" of menu bar item "File" of menu bar 1' >/dev/null
+wait_for 'COMMAND id=101 source=0' "$T/app.log" 15
+sleep 1
+STATE="$(ui 'get enabled of menu item "Undo" of menu "Edit" of menu bar item "Edit" of menu bar 1')"
+echo "    Undo enabled after New: $STATE"
+[ "$STATE" = "true" ]
+
+ui 'click menu item "Loop Mode" of menu "Edit" of menu bar item "Edit" of menu bar 1' >/dev/null
+wait_for 'COMMAND id=303 source=0' "$T/app.log" 15
+sleep 1
+MARK="$(ui 'get value of attribute "AXMenuItemMarkChar" of menu item "Loop Mode" of menu "Edit" of menu bar item "Edit" of menu bar 1')"
+echo "    Loop Mode tick after choosing it: '$MARK'"
+[ -n "$MARK" ] && [ "$MARK" != "missing value" ]
+
+echo "==> A menu the program fills in only when it opens"
+RECENT="$(ui 'get name of every menu item of menu "Recent Files" of menu item "Recent Files" of menu "File" of menu bar item "File" of menu bar 1')"
+echo "    Recent Files: $RECENT"
+grep -q 'one.wav' <<<"$RECENT"
+
+echo "==> A long plugin list arrives whole"
+COUNT="$(ui 'get count of menu items of menu "VST" of menu item "VST" of menu "Effects" of menu bar item "Effects" of menu bar 1')"
+echo "    items in Effects > VST: $COUNT"
+[ "$COUNT" = "1200" ]
+LAST="$(ui 'get name of menu item 1200 of menu "VST" of menu item "VST" of menu "Effects" of menu bar item "Effects" of menu bar 1')"
+echo "    last one: $LAST"
+[ "$LAST" = "Plugin 1200" ]
+AMP="$(ui 'get name of menu item 2 of menu "Effects" of menu bar item "Effects" of menu bar 1')"
+echo "    ampersand kept: $AMP"
+[ "$AMP" = "Rock & Roll Filter" ]
+
+echo "==> Shortcuts are shown beside the items"
+KEY="$(ui 'get value of attribute "AXMenuItemCmdChar" of menu item "New" of menu "File" of menu bar item "File" of menu bar 1')"
+echo "    New shows: Command-$KEY"
+[ "$KEY" = "N" ]
+
+echo "==> The program's own keyboard shortcut still reaches the program, once"
+BEFORE="$(grep -c 'COMMAND id=101' "$T/app.log" || true)"
+perl -e 'alarm 30; exec @ARGV' osascript -e 'tell application "System Events" to keystroke "n" using command down' >/dev/null 2>&1 || true
+wait_for 'COMMAND id=101 source=1' "$T/app.log" 15
+sleep 1
+AFTER="$(grep -c 'COMMAND id=101' "$T/app.log" || true)"
+echo "    New commands before: $BEFORE, after the key press: $AFTER"
+[ "$AFTER" = "$((BEFORE + 1))" ]
+
+echo "==> The title bar takes the window's colour"
+wait_for 'title bar colour 466074' "$T/run.log" 20
+grep 'title bar colour' "$T/run.log" | tail -n 2 | sed 's/^/    /'
+
+echo "==> Pictures for a person to check"
+ui 'click menu bar item "Effects" of menu bar 1' >/dev/null || true
+sleep 1
+screencapture -x "$SHOTS/2-menu-open.png" || true
+perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+sleep 1
+screencapture -x "$SHOTS/3-window.png" || true
+
+echo "==> Quit from the application menu closes the program in its own way"
+ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
+wait_for '^CLOSE' "$T/app.log" 15
+wait_for '^EXIT' "$T/app.log" 15
+wait "$RUN_PID" || true
+
+echo "--- what the stand-in program saw ---"
+grep -v '^INITPOPUP' "$T/app.log" | tr -d '\r' | sed 's/^/    /'
+echo "    (menus announced to it: $(grep -c '^INITPOPUP' "$T/app.log" || true))"
+echo "--- Mac half ---"
+grep 'auditionm-shim(mac)' "$T/run.log" | tail -n 12 | cut -c1-200 | sed 's/^/    /' || true
+
+WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
+echo "In-app shim test passed."

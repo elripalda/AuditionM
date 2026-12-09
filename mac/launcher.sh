@@ -63,6 +63,14 @@ VST_DIR="$VST_ROOT/Mac Audio Units"
 # Optional list of plugin makers to show in Audition, one per line. Empty or missing = all.
 MAKERS_FILE="$DATA_DIR/plugin-makers.txt"
 
+# In-app shim: puts Audition's menus in the Mac menu bar and matches the title
+# bar to the window. A small Windows library inside Audition (SHIM_DLL), its
+# Mac half beside Wine's own libraries (SHIM_SO), and the program that starts
+# Audition with the library loaded (SHIM_START).
+SHIM_DLL="$WINE_HOME/lib/wine/i386-windows/auditionm.dll"
+SHIM_SO="$WINE_HOME/lib/wine/x86_64-unix/auditionm.so"
+SHIM_START="$RES/shim/auditionm-start.exe"
+
 PROGRESS_PID=""
 FORCE_IMPORT=0
 
@@ -905,6 +913,34 @@ maintenance_menu() {
     esac
 }
 
+# Gets the in-app shim ready for the program about to start. Fails when this
+# build has no shim or it has been switched off, and the program then starts
+# the plain way, with its menus in its window.
+prepare_shim() {
+    [ -f "$SHIM_DLL" ] && [ -f "$SHIM_SO" ] && [ -f "$SHIM_START" ] || return 1
+    [ -f "$DATA_DIR/.no-shim" ] && return 1
+    [ -d "$WINEPREFIX/drive_c/windows" ] || return 1
+    # Windows programs load libraries from the system folder. Wine sees its
+    # marker in this copy and loads the one beside its own libraries, Mac half
+    # included.
+    mkdir -p "$SYS32"
+    if ! cmp -s "$SHIM_DLL" "$SYS32/auditionm.dll"; then
+        cp "$SHIM_DLL" "$SYS32/auditionm.dll" || return 1
+    fi
+    : >"$LOG_DIR/shim.log"
+    export AUDITIONM_SHIM_LOG="$(to_z "$LOG_DIR/shim.log")"
+    # What the shim read from the program's menu bar, for problem reports.
+    export AUDITIONM_MENU_DUMP="$(to_z "$LOG_DIR/menu.log")"
+    export AUDITIONM_VERSION="$WRAPPER_VERSION"
+    if [ -f "$DATA_DIR/.keep-window-menu" ]; then
+        export AUDITIONM_KEEP_WINDOW_MENU=1
+    fi
+    if [ -f "$DATA_DIR/.no-title-tint" ]; then
+        export AUDITIONM_NO_TITLE_TINT=1
+    fi
+    return 0
+}
+
 launch() {
     local arg
     local args=()
@@ -928,6 +964,11 @@ launch() {
     # Wine takes over this process. The app's native stub stays alive as its
     # parent, which is what makes macOS ask for the microphone as this app.
     name_session
+    if prepare_shim; then
+        log "in-app shim: on"
+        exec "$WINE_MAIN" "$SHIM_START" "$INSTALL_WIN\\Audition.exe" "${args[@]}" >"$LOG_DIR/wine.log" 2>&1
+    fi
+    log "in-app shim: off"
     exec "$WINE_MAIN" "$INSTALL_WIN\\Audition.exe" "${args[@]}" >"$LOG_DIR/wine.log" 2>&1
 }
 
@@ -993,6 +1034,19 @@ while [ $# -gt 0 ]; do
             ensure_rosetta || exit 1
             name_session
             exec "$WINE_MAIN" "$@"
+            ;;
+        --shim-run)
+            # Start any Windows program the way Audition is started, in-app shim
+            # included. The tests use it with a stand-in program.
+            shift
+            ensure_rosetta || exit 1
+            mkdir -p "$LOG_DIR"
+            prepare_shim || {
+                printf 'The in-app shim is not part of this build, or the Windows environment is not set up yet.\n' >&2
+                exit 1
+            }
+            name_session
+            exec "$WINE_MAIN" "$SHIM_START" "$@"
             ;;
         *) PASS_ARGS+=("$1") ;;
     esac

@@ -124,6 +124,37 @@ i686-w64-mingw32-gcc -O2 -Wall -Wextra -shared -static-libgcc \
 echo "    helper   : $(file -b "$RES/bridge/aubridge-host" | head -n 1)"
 echo "    stand-in : $(file -b "$RES/bridge/aubridge.dll")"
 
+echo "==> In-app shim (menus in the Mac menu bar, title bar colour)"
+# Three small programs of our own:
+#   auditionm.dll        32-bit Windows library that runs inside Audition
+#   auditionm.so         its Mac half, placed beside Wine's own libraries
+#   auditionm-start.exe  starts Audition and has it load the library
+PE_LIB="$RES/wine/lib/wine/i386-windows"
+test -d "$PE_LIB"
+mkdir -p "$RES/shim"
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -shared -static-libgcc \
+    -o "$WORK/auditionm.dll" "$ROOT/shim/win/shim.c" -luser32 -lgdi32
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -municode -mwindows -static-libgcc \
+    -o "$RES/shim/auditionm-start.exe" "$ROOT/shim/win/start.c"
+clang -O2 -Wall -Wextra -fobjc-arc -arch x86_64 -mmacosx-version-min=10.15 -dynamiclib \
+    -framework Cocoa -o "$UNIXLIB/auditionm.so" "$ROOT/shim/mac/shim_unix.m"
+# Wine lets a Windows library call into a Mac half only if the library carries
+# Wine's own marker: this text, straight after the 64-byte header every Windows
+# program begins with. Check there is room for it before writing.
+PE_OFFSET="$(od -An -t u4 -j 60 -N 4 "$WORK/auditionm.dll" | tr -d ' ')"
+if [ "${PE_OFFSET:-0}" -lt 96 ]; then
+    echo "error: no room for Wine's marker in auditionm.dll (program header at ${PE_OFFSET:-?})"
+    exit 1
+fi
+printf 'Wine builtin DLL' | dd of="$WORK/auditionm.dll" bs=1 seek=64 conv=notrunc 2>/dev/null
+dd if=/dev/zero of="$WORK/auditionm.dll" bs=1 seek=80 count=16 conv=notrunc 2>/dev/null
+cp "$WORK/auditionm.dll" "$PE_LIB/auditionm.dll"
+echo "    library  : $(file -b "$PE_LIB/auditionm.dll")"
+echo "    marker   : $(dd if="$PE_LIB/auditionm.dll" bs=1 skip=64 count=16 2>/dev/null)"
+echo "    Mac half : $(file -b "$UNIXLIB/auditionm.so" | head -n 1)"
+echo "    starter  : $(file -b "$RES/shim/auditionm-start.exe")"
+nm -gU "$UNIXLIB/auditionm.so" | grep -c '__wine_unix_call' | sed 's/^/    entry tables exported: /'
+
 echo "==> Icon"
 # The icon is a finished 1024 px picture kept beside this script (the speaker
 # on a glass tile). make_icon.py draws a plain stand-in if that file is missing.

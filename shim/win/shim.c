@@ -1,0 +1,737 @@
+/*
+ * AuditionM in-app shim, Windows half ("auditionm.dll", 32-bit).
+ *
+ * Loaded into the running Audition by auditionm-start.exe. It changes nothing
+ * in Audition's files or code. It uses only what Windows offers any program:
+ *
+ *  - reads the main window's menu bar and hands it to the Mac half, which
+ *    shows it in the Mac menu bar;
+ *  - when a Mac menu item is chosen, posts the same WM_COMMAND the window's
+ *    own menu would have sent;
+ *  - asks the main window to treat the strip where its menu bar sat as part
+ *    of its content, so the bar is not shown twice;
+ *  - tells the Mac half what colour each window is, so the title bar can
+ *    match it.
+ *
+ * The Mac half is reached through Wine's "unix call" gate, which Wine opens
+ * only to libraries marked as its own (build.sh adds the marker). Run outside
+ * Wine, the gate is missing and only the Windows-side parts do anything;
+ * that is how the tests on a Windows PC exercise this file.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../shim_protocol.h"
+
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+
+#define STATUS_OK 0L
+#define MEMORY_WINE_UNIX_FUNCS 1000 /* MemoryWineUnixFuncs in Wine's winternl.h */
+#define MAX_MENU_DEPTH 8
+#define MAX_MENU_ITEMS 20000
+#define TICK_MS 200
+
+typedef LONG(WINAPI *unix_dispatcher_t)(unsigned __int64 handle, unsigned int code, void *args);
+typedef LONG(WINAPI *query_memory_t)(HANDLE process, const void *address, int info_class, void *buffer, SIZE_T length,
+                                     SIZE_T *result_length);
+
+static HMODULE self_module;
+static unsigned __int64 unix_handle;
+static unix_dispatcher_t unix_dispatch;
+
+static HWND frame;          /* the main window whose menu is mirrored */
+static WNDPROC frame_proc;  /* its window procedure before ours */
+static BOOL frame_unicode;
+static BOOL hide_window_menu = TRUE;
+static BOOL tint_title_bars = TRUE;
+
+static char *menu_text;
+static size_t menu_len, menu_cap;
+static unsigned menu_items;
+static DWORD last_hash;
+static BOOL have_pushed;
+
+static HANDLE log_file = INVALID_HANDLE_VALUE;
+static char dump_path[MAX_PATH];
+
+/* ------------------------------------------------------------------------ */
+/* Logging                                                                    */
+/* ------------------------------------------------------------------------ */
+
+static void shim_log(const char *format, ...) {
+    char line[600];
+    int used;
+    DWORD written;
+    HANDLE err;
+    va_list args;
+
+    used = snprintf(line, sizeof(line), "auditionm-shim: ");
+    va_start(args, format);
+    used += vsnprintf(line + used, sizeof(line) - (size_t)used - 2, format, args);
+    va_end(args);
+    if (used < 0 || used > (int)sizeof(line) - 2) {
+        used = (int)sizeof(line) - 2;
+    }
+    line[used++] = '\n';
+
+    if (log_file != INVALID_HANDLE_VALUE) {
+        WriteFile(log_file, line, (DWORD)used, &written, NULL);
+    }
+    err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err != NULL && err != INVALID_HANDLE_VALUE) {
+        WriteFile(err, line, (DWORD)used, &written, NULL);
+    }
+}
+
+static BOOL env_is_set(const char *name) {
+    char value[8];
+    DWORD n = GetEnvironmentVariableA(name, value, sizeof(value));
+    return n > 0 && !(n == 1 && value[0] == '0');
+}
+
+/* ------------------------------------------------------------------------ */
+/* The gate to the Mac half                                                   */
+/* ------------------------------------------------------------------------ */
+
+static BOOL unix_init(void) {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    void **slot;
+    query_memory_t query;
+    LONG status;
+
+    if (ntdll == NULL) {
+        return FALSE;
+    }
+    /* Wine exports a variable holding the gate's address; Windows has no such export. */
+    slot = (void **)(void *)GetProcAddress(ntdll, "__wine_unix_call_dispatcher");
+    query = (query_memory_t)(void *)GetProcAddress(ntdll, "NtQueryVirtualMemory");
+    if (slot == NULL || *slot == NULL || query == NULL) {
+        return FALSE;
+    }
+    status = query(GetCurrentProcess(), self_module, MEMORY_WINE_UNIX_FUNCS, &unix_handle, sizeof(unix_handle), NULL);
+    if (status != STATUS_OK) {
+        shim_log("the Mac half is not reachable (status %08lx); is the library marked as Wine's own?",
+                 (unsigned long)status);
+        return FALSE;
+    }
+    unix_dispatch = (unix_dispatcher_t)*slot;
+    return TRUE;
+}
+
+static LONG unix_call(unsigned int code, void *args) {
+    if (unix_dispatch == NULL) {
+        return (LONG)0xC00000BBL; /* STATUS_NOT_SUPPORTED */
+    }
+    return unix_dispatch(unix_handle, code, args);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Reading the menu bar                                                       */
+/* ------------------------------------------------------------------------ */
+
+static BOOL text_reserve(size_t extra) {
+    if (menu_len + extra + 1 > menu_cap) {
+        size_t wanted = (menu_cap ? menu_cap * 2 : 16384);
+        char *grown;
+        while (wanted < menu_len + extra + 1) {
+            wanted *= 2;
+        }
+        grown = menu_text ? HeapReAlloc(GetProcessHeap(), 0, menu_text, wanted) : HeapAlloc(GetProcessHeap(), 0, wanted);
+        if (grown == NULL) {
+            return FALSE;
+        }
+        menu_text = grown;
+        menu_cap = wanted;
+    }
+    return TRUE;
+}
+
+static void text_append(const char *bytes, size_t count) {
+    if (text_reserve(count)) {
+        memcpy(menu_text + menu_len, bytes, count);
+        menu_len += count;
+        menu_text[menu_len] = 0;
+    }
+}
+
+/* Appends UTF-16 text as UTF-8, with anything that would break a line turned into a space. */
+static void text_append_wide(const WCHAR *text, int count) {
+    char utf8[1600];
+    int n, i;
+
+    if (count <= 0) {
+        return;
+    }
+    n = WideCharToMultiByte(CP_UTF8, 0, text, count, utf8, sizeof(utf8), NULL, NULL);
+    for (i = 0; i < n; i++) {
+        if ((unsigned char)utf8[i] < 0x20) {
+            utf8[i] = ' ';
+        }
+    }
+    if (n > 0) {
+        text_append(utf8, (size_t)n);
+    }
+}
+
+/*
+ * "&Save\tCtrl+S" -> title "Save", shortcut "Ctrl+S". A single "&" marks the
+ * underlined letter and is dropped; "&&" is a real ampersand.
+ */
+static void split_item_text(const WCHAR *raw, WCHAR *title, int *title_len, const WCHAR **shortcut, int *shortcut_len) {
+    int out = 0;
+    const WCHAR *p = raw;
+
+    *shortcut = NULL;
+    *shortcut_len = 0;
+    while (*p) {
+        if (*p == '\t' || *p == '\a') { /* tab, or the mark for right-aligned text */
+            *shortcut = p + 1;
+            *shortcut_len = lstrlenW(p + 1);
+            break;
+        }
+        if (*p == '&') {
+            if (p[1] == '&') {
+                title[out++] = '&';
+                p += 2;
+                continue;
+            }
+            p++;
+            continue;
+        }
+        title[out++] = *p++;
+    }
+    while (out > 0 && title[out - 1] == ' ') {
+        out--;
+    }
+    *title_len = out;
+}
+
+static void serialize_menu(HMENU menu, int depth) {
+    int count = GetMenuItemCount(menu);
+    int i;
+
+    if (count <= 0 || depth > MAX_MENU_DEPTH) {
+        return;
+    }
+    for (i = 0; i < count && menu_items < MAX_MENU_ITEMS; i++) {
+        WCHAR raw[512], title[512];
+        const WCHAR *shortcut;
+        int title_len, shortcut_len;
+        unsigned flags = 0;
+        char head[64];
+        MENUITEMINFOW info;
+
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING;
+        info.dwTypeData = raw;
+        info.cch = ARRAY_SIZE(raw) - 1;
+        raw[0] = 0;
+        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info)) {
+            continue;
+        }
+        raw[ARRAY_SIZE(raw) - 1] = 0;
+        if (info.fType & MFT_OWNERDRAW) {
+            raw[0] = 0;
+        }
+        split_item_text(raw, title, &title_len, &shortcut, &shortcut_len);
+
+        if (info.fType & MFT_SEPARATOR) {
+            flags |= SHIM_ITEM_SEPARATOR;
+        }
+        if (info.fState & (MFS_DISABLED | MFS_GRAYED)) {
+            flags |= SHIM_ITEM_DISABLED;
+        }
+        if (info.fState & MFS_CHECKED) {
+            flags |= SHIM_ITEM_CHECKED;
+        }
+        if (info.fType & MFT_RADIOCHECK) {
+            flags |= SHIM_ITEM_RADIO;
+        }
+        if (info.hSubMenu != NULL) {
+            flags |= SHIM_ITEM_SUBMENU;
+        }
+        if (title_len == 0 && !(flags & SHIM_ITEM_SEPARATOR)) {
+            flags |= SHIM_ITEM_NO_TEXT;
+        }
+
+        snprintf(head, sizeof(head), "%d\t%u\t%u\t%u\t", depth, flags, info.hSubMenu ? 0u : (unsigned)info.wID,
+                 (unsigned)(UINT_PTR)info.hSubMenu);
+        text_append(head, strlen(head));
+        text_append_wide(title, title_len);
+        text_append("\t", 1);
+        text_append_wide(shortcut, shortcut_len);
+        text_append("\n", 1);
+        menu_items++;
+
+        if (info.hSubMenu != NULL) {
+            serialize_menu(info.hSubMenu, depth + 1);
+        }
+    }
+}
+
+static DWORD hash_bytes(const char *bytes, size_t count) {
+    DWORD hash = 2166136261u;
+    size_t i;
+    for (i = 0; i < count; i++) {
+        hash = (hash ^ (unsigned char)bytes[i]) * 16777619u;
+    }
+    return hash;
+}
+
+static void dump_menu(void) {
+    HANDLE file;
+    DWORD written;
+
+    if (!dump_path[0]) {
+        return;
+    }
+    file = CreateFileA(dump_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    if (menu_len) {
+        WriteFile(file, menu_text, (DWORD)menu_len, &written, NULL);
+    }
+    CloseHandle(file);
+}
+
+/*
+ * Reads the menu bar and sends it to the Mac half if it changed. An answer to
+ * a "menu is opening" event (reply_to != 0) is always sent, changed or not,
+ * because the Mac side is waiting for it.
+ */
+static void push_menu(DWORD reply_to) {
+    HMENU menu = (frame && IsWindow(frame)) ? GetMenu(frame) : NULL;
+    DWORD hash;
+    struct shim_set_menu args;
+
+    menu_len = 0;
+    menu_items = 0;
+    if (!text_reserve(1)) {
+        return;
+    }
+    menu_text[0] = 0;
+    if (menu != NULL) {
+        serialize_menu(menu, 0);
+    }
+    hash = hash_bytes(menu_text, menu_len);
+    if (!reply_to && have_pushed && hash == last_hash) {
+        return;
+    }
+    if (hash != last_hash || !have_pushed) {
+        shim_log("menu bar: %u items, %u bytes", menu_items, (unsigned)menu_len);
+        dump_menu();
+    }
+    last_hash = hash;
+    have_pushed = TRUE;
+
+    memset(&args, 0, sizeof(args));
+    args.text = (uint32_t)(UINT_PTR)menu_text;
+    args.length = (uint32_t)menu_len;
+    args.reply_to = reply_to;
+    unix_call(SHIM_CALL_SET_MENU, &args);
+}
+
+/*
+ * A program enables, ticks and fills in its menus when Windows tells it one
+ * is about to show. Nothing shows here, so say it ourselves.
+ */
+static void announce_popup(HMENU popup, UINT index) {
+    DWORD_PTR result;
+    if (frame == NULL || !IsMenu(popup)) {
+        return;
+    }
+    SendMessageTimeoutW(frame, WM_INITMENUPOPUP, (WPARAM)popup, MAKELPARAM(index, FALSE), SMTO_ABORTIFHUNG, 150,
+                        &result);
+}
+
+/* The same for every menu of the menu bar, so their first showing is already right. */
+static void prime_menu_bar(void) {
+    HMENU bar = (frame && IsWindow(frame)) ? GetMenu(frame) : NULL;
+    DWORD_PTR result;
+    int count, i;
+
+    if (bar == NULL) {
+        return;
+    }
+    SendMessageTimeoutW(frame, WM_INITMENU, (WPARAM)bar, 0, SMTO_ABORTIFHUNG, 150, &result);
+    count = GetMenuItemCount(bar);
+    for (i = 0; i < count; i++) {
+        HMENU popup = GetSubMenu(bar, i);
+        if (popup != NULL) {
+            announce_popup(popup, (UINT)i);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* The main window                                                            */
+/* ------------------------------------------------------------------------ */
+
+static LRESULT call_previous(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    WNDPROC previous = frame_proc;
+    if (previous == NULL) {
+        return frame_unicode ? DefWindowProcW(hwnd, message, wparam, lparam)
+                             : DefWindowProcA(hwnd, message, wparam, lparam);
+    }
+    return frame_unicode ? CallWindowProcW(previous, hwnd, message, wparam, lparam)
+                         : CallWindowProcA(previous, hwnd, message, wparam, lparam);
+}
+
+static LRESULT CALLBACK frame_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+        case WM_NCCALCSIZE:
+            /*
+             * Windows lays a window out as frame, title, menu bar, content.
+             * Give the menu bar's strip to the content: the menu stays
+             * attached and working for the program, it just has no room on
+             * screen. The Mac menu bar shows it instead.
+             */
+            if (hide_window_menu && lparam != 0 && GetMenu(hwnd) != NULL) {
+                RECT *rect = (RECT *)lparam; /* first rectangle in both forms of this message */
+                RECT proposed = *rect;
+                RECT edges = {0, 0, 0, 0};
+                LRESULT result = call_previous(hwnd, message, wparam, lparam);
+                LONG top_without_menu;
+
+                AdjustWindowRectEx(&edges, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), FALSE,
+                                   (DWORD)GetWindowLongW(hwnd, GWL_EXSTYLE));
+                top_without_menu = proposed.top - edges.top; /* edges.top is negative */
+                if (rect->top > top_without_menu && top_without_menu < rect->bottom) {
+                    rect->top = top_without_menu;
+                }
+                return result;
+            }
+            break;
+
+        case WM_SYSCOMMAND:
+            /* Alt or F10 would walk into the menu bar that is not on screen. */
+            if (hide_window_menu && (wparam & 0xFFF0) == SC_KEYMENU) {
+                return 0;
+            }
+            break;
+
+        case WM_NCDESTROY: {
+            LRESULT result = call_previous(hwnd, message, wparam, lparam);
+            if (hwnd == frame) {
+                frame = NULL;
+                frame_proc = NULL;
+            }
+            return result;
+        }
+    }
+    return call_previous(hwnd, message, wparam, lparam);
+}
+
+static BOOL CALLBACK find_frame_proc(HWND hwnd, LPARAM lparam) {
+    DWORD pid = 0;
+    LONG style;
+
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) {
+        return TRUE;
+    }
+    style = GetWindowLongW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) || (style & WS_CAPTION) != WS_CAPTION) {
+        return TRUE;
+    }
+    if (GetWindow(hwnd, GW_OWNER) != NULL || GetMenu(hwnd) == NULL) {
+        return TRUE;
+    }
+    *(HWND *)lparam = hwnd;
+    return FALSE;
+}
+
+/* The main window: a titled, unowned top-level window of this program that has a menu bar. */
+static void find_and_attach_frame(void) {
+    HWND found = NULL;
+
+    EnumWindows(find_frame_proc, (LPARAM)&found);
+    if (found == NULL) {
+        return;
+    }
+    frame_unicode = IsWindowUnicode(found);
+    /* Know the previous procedure before ours can be called. */
+    frame_proc = (WNDPROC)(frame_unicode ? GetWindowLongPtrW(found, GWLP_WNDPROC) : GetWindowLongPtrA(found, GWLP_WNDPROC));
+    frame = found;
+    if (frame_unicode) {
+        SetWindowLongPtrW(found, GWLP_WNDPROC, (LONG_PTR)frame_wndproc);
+    } else {
+        SetWindowLongPtrA(found, GWLP_WNDPROC, (LONG_PTR)frame_wndproc);
+    }
+    shim_log("main window %p attached (%s, window menu %s)", (void *)found, frame_unicode ? "unicode" : "ansi",
+             hide_window_menu ? "hidden" : "kept");
+    if (hide_window_menu) {
+        SetWindowPos(found, NULL, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    }
+    have_pushed = FALSE;
+    prime_menu_bar();
+    push_menu(0);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Window colours, for the title bars                                         */
+/* ------------------------------------------------------------------------ */
+
+struct seen_window {
+    HWND hwnd;
+    COLORREF colour;
+    DWORD first_seen;
+    DWORD last_sample;
+    BOOL sampled;
+};
+
+static struct seen_window seen[64];
+static int seen_count;
+
+/* The colour most of a row of points near the top of the window's content has. */
+static COLORREF sample_window(HWND hwnd) {
+    RECT rect;
+    HDC dc;
+    COLORREF got[7], best = CLR_INVALID;
+    int n = 0, i, j, best_votes = 0;
+
+    if (IsIconic(hwnd) || !GetClientRect(hwnd, &rect) || rect.right < 48 || rect.bottom < 24) {
+        return CLR_INVALID;
+    }
+    dc = GetDC(hwnd);
+    if (dc == NULL) {
+        return CLR_INVALID;
+    }
+    for (i = 1; i <= 7; i++) {
+        COLORREF c = GetPixel(dc, rect.right * i / 8, 5);
+        if (c != CLR_INVALID) {
+            got[n++] = c;
+        }
+    }
+    ReleaseDC(hwnd, dc);
+    for (i = 0; i < n; i++) {
+        int votes = 0;
+        for (j = 0; j < n; j++) {
+            if (got[j] == got[i]) {
+                votes++;
+            }
+        }
+        if (votes > best_votes) {
+            best_votes = votes;
+            best = got[i];
+        }
+    }
+    return best;
+}
+
+static BOOL CALLBACK colour_proc(HWND hwnd, LPARAM lparam) {
+    DWORD pid = 0, now = GetTickCount(), interval;
+    LONG style;
+    struct seen_window *entry = NULL;
+    COLORREF colour;
+    int i;
+
+    (void)lparam;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    style = GetWindowLongW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) || (style & WS_CAPTION) != WS_CAPTION) {
+        return TRUE;
+    }
+    for (i = 0; i < seen_count; i++) {
+        if (seen[i].hwnd == hwnd) {
+            entry = &seen[i];
+            break;
+        }
+    }
+    if (entry == NULL) {
+        if (seen_count >= (int)ARRAY_SIZE(seen)) {
+            return TRUE;
+        }
+        entry = &seen[seen_count++];
+        memset(entry, 0, sizeof(*entry));
+        entry->hwnd = hwnd;
+        entry->first_seen = now;
+        entry->colour = CLR_INVALID;
+    }
+    /* Give a new window a moment to paint; then look again now and then, the
+       main window more often because its look can be changed in its settings. */
+    if (now - entry->first_seen < 400) {
+        return TRUE;
+    }
+    interval = (now - entry->first_seen < 20000) ? 1500 : (hwnd == frame ? 5000 : 15000);
+    if (entry->sampled && now - entry->last_sample < interval) {
+        return TRUE;
+    }
+    entry->sampled = TRUE;
+    entry->last_sample = now;
+    colour = sample_window(hwnd);
+    if (colour != CLR_INVALID && colour != entry->colour) {
+        struct shim_window_color args;
+        memset(&args, 0, sizeof(args));
+        args.hwnd = (uint32_t)(UINT_PTR)hwnd;
+        args.rgb = (uint32_t)colour;
+        entry->colour = colour;
+        shim_log("window %p colour %06lx", (void *)hwnd, (unsigned long)colour);
+        unix_call(SHIM_CALL_SET_WINDOW_COLOR, &args);
+    }
+    return TRUE;
+}
+
+static void update_window_colours(void) {
+    int i;
+    if (!tint_title_bars) {
+        return;
+    }
+    for (i = 0; i < seen_count;) {
+        if (!IsWindow(seen[i].hwnd)) {
+            seen[i] = seen[--seen_count];
+        } else {
+            i++;
+        }
+    }
+    EnumWindows(colour_proc, 0);
+}
+
+/* ------------------------------------------------------------------------ */
+/* The shim's own thread                                                      */
+/* ------------------------------------------------------------------------ */
+
+static void handle_event(const struct shim_wait_event *event, DWORD *resync_at) {
+    switch (event->type) {
+        case SHIM_EVENT_COMMAND:
+            if (frame != NULL && IsWindow(frame)) {
+                /* Exactly what the window's own menu sends when an item is chosen. */
+                PostMessageW(frame, WM_COMMAND, MAKEWPARAM(event->a & 0xFFFF, 0), 0);
+                *resync_at = GetTickCount() + 300;
+            }
+            break;
+
+        case SHIM_EVENT_MENU_OPEN:
+            if (frame != NULL && IsWindow(frame)) {
+                HMENU bar = GetMenu(frame);
+                HMENU popup = (HMENU)(UINT_PTR)event->a;
+                if (bar != NULL && event->b < 4096 && GetSubMenu(bar, (int)event->b) == popup) {
+                    DWORD_PTR result;
+                    SendMessageTimeoutW(frame, WM_INITMENU, (WPARAM)bar, 0, SMTO_ABORTIFHUNG, 150, &result);
+                }
+                announce_popup(popup, event->b);
+            }
+            push_menu(event->serial);
+            break;
+
+        case SHIM_EVENT_QUIT:
+            /* The same as the window's close button, so unsaved work is asked
+               about. Not while a dialog has the window disabled. */
+            if (frame != NULL && IsWindow(frame)) {
+                if (IsWindowEnabled(frame)) {
+                    PostMessageW(frame, WM_CLOSE, 0, 0);
+                } else {
+                    MessageBeep(MB_OK);
+                }
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+static DWORD WINAPI shim_thread(void *unused) {
+    DWORD last_check = 0, last_colours = 0, resync_at = 0;
+    BOOL on_wine;
+
+    (void)unused;
+    on_wine = unix_init();
+    if (on_wine) {
+        struct shim_hello hello;
+        memset(&hello, 0, sizeof(hello));
+        hello.version = SHIM_PROTOCOL_VERSION;
+        hello.flags = tint_title_bars ? 0 : SHIM_HELLO_NO_TINT;
+        unix_call(SHIM_CALL_HELLO, &hello);
+        shim_log("started, Mac half version %u", hello.reply_version);
+    } else {
+        shim_log("started without a Mac half (not running under Wine)");
+    }
+
+    for (;;) {
+        struct shim_wait_event event;
+        LONG status = 1;
+        DWORD now;
+
+        memset(&event, 0, sizeof(event));
+        event.timeout_ms = TICK_MS;
+        if (on_wine) {
+            status = unix_call(SHIM_CALL_WAIT_EVENT, &event);
+            if (status != STATUS_OK && status != 0x102 /* STATUS_TIMEOUT */) {
+                Sleep(TICK_MS); /* never spin if the gate misbehaves */
+            }
+        } else {
+            Sleep(TICK_MS);
+        }
+
+        if (frame == NULL || !IsWindow(frame)) {
+            frame = NULL;
+            frame_proc = NULL;
+            find_and_attach_frame();
+        }
+        if (status == STATUS_OK && event.type != SHIM_EVENT_NONE) {
+            handle_event(&event, &resync_at);
+        }
+
+        now = GetTickCount();
+        if (resync_at != 0 && (LONG)(now - resync_at) >= 0) {
+            resync_at = 0;
+            prime_menu_bar();
+            push_menu(0);
+            last_check = now;
+        } else if (now - last_check >= 1000) {
+            /* Catches a program swapping its whole menu bar, as Audition does between its views. */
+            push_menu(0);
+            last_check = now;
+        }
+        if (now - last_colours >= 500) {
+            update_window_colours();
+            last_colours = now;
+        }
+    }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        char path[MAX_PATH];
+        HMODULE pinned;
+        HANDLE thread;
+
+        self_module = instance;
+        DisableThreadLibraryCalls(instance);
+        /* Stay loaded for the life of the program: the main window calls into this file. */
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(void *)DllMain,
+                           &pinned);
+
+        if (GetEnvironmentVariableA("AUDITIONM_SHIM_LOG", path, sizeof(path)) > 0) {
+            log_file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, NULL);
+        }
+        if (GetEnvironmentVariableA("AUDITIONM_MENU_DUMP", dump_path, sizeof(dump_path)) == 0) {
+            dump_path[0] = 0;
+        }
+        hide_window_menu = !env_is_set("AUDITIONM_KEEP_WINDOW_MENU");
+        tint_title_bars = !env_is_set("AUDITIONM_NO_TITLE_TINT");
+
+        thread = CreateThread(NULL, 0, shim_thread, NULL, 0, NULL);
+        if (thread != NULL) {
+            CloseHandle(thread);
+        }
+    }
+    return TRUE;
+}

@@ -10,6 +10,10 @@ on:
         description: "GitHub machine type. Try another Apple silicon label (macos-15) if macos-latest has no capacity. Intel runners do not work: Wine setup hangs there."
         default: macos-latest
         type: string
+      tests:
+        description: "Which tests to run: all, or shim for only the in-app shim test (quicker while working on it)."
+        default: all
+        type: string
 
 permissions:
   contents: write
@@ -41,13 +45,27 @@ jobs:
         run: bash mac/build.sh
 
       - name: Smoke test
+        if: ${{ github.event.inputs.tests != 'shim' }}
         run: bash mac/ci-smoke-test.sh "dist/AuditionM.app"
 
       # Runs for releases too, so one build both tests and publishes.
       - name: Plugin bridge test
+        if: ${{ github.event.inputs.tests != 'shim' }}
         run: bash bridge/ci-bridge-test.sh "dist/AuditionM.app"
 
+      - name: In-app shim test
+        run: bash shim/ci-shim-test.sh "dist/AuditionM.app"
+
+      - name: Upload shim test pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shim-shots
+          path: build/shim-shots
+          if-no-files-found: ignore
+
       - name: Upload build
+        if: ${{ github.event.inputs.tests != 'shim' }}
         uses: actions/upload-artifact@v4
         with:
           name: AuditionM-mac
