@@ -142,7 +142,7 @@ release for every tag that starts with `v`.
 | Path | Purpose |
 |---|---|
 | `tools/package-install.ps1` | Windows: makes the transfer package from an installed Audition 1.5 |
-| `mac/stub.m` | The app's native entry point: asks for the microphone, runs the launcher, stays alive as its parent |
+| `mac/app/` | The app's native part: draws the setup window, the splash and the launcher's questions, asks for the microphone, runs the launcher and stays alive as its parent |
 | `mac/launcher.sh` | First-run setup, import, fonts, plugin list, starting Audition |
 | `mac/build.sh` | Downloads the pinned Wine build and assembles the app |
 | `mac/ci-smoke-test.sh` | Automated check of the app with placeholder files |

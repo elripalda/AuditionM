@@ -100,9 +100,8 @@ chmod 755 "$RES/launcher.sh"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" "$SRC/Info.plist" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
-cc -O2 -Wall -Wextra -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
-    -framework Foundation -framework AVFoundation -framework CoreAudio \
-    -o "$APP/Contents/MacOS/Audition15" "$SRC/stub.m"
+# The native part: draws the setup window, the splash and the launcher's questions.
+bash "$SRC/app/build-stub.sh" "$APP"
 bash -n "$RES/launcher.sh"
 
 echo "==> Plugin bridge"

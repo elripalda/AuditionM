@@ -1,0 +1,71 @@
+name: Native windows
+
+# Compiles only the app's native part (no Wine download) and takes pictures of
+# every window it shows, so their look can be checked without a Mac at hand.
+# With "full" it also builds the whole app and runs a real first start on a
+# stand-in package.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub machine type (Apple silicon)."
+        default: macos-latest
+        type: string
+      full:
+        description: "yes = also build the whole app and run a real first start (slow)."
+        default: "no"
+        type: string
+  push:
+    branches: ["feature/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compile the native part
+        run: bash mac/app/ci-ui-test.sh build
+
+      - name: Pictures of every window
+        run: bash mac/app/ci-ui-test.sh shots
+
+      - name: Launcher functions against the real windows
+        run: bash mac/app/ci-ui-test.sh flow
+
+      - name: Upload pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-shots
+          path: build/ui-shots
+          if-no-files-found: warn
+
+      - name: No compiler warnings
+        run: bash mac/app/ci-ui-test.sh warnings
+
+  first-start:
+    if: ${{ github.event.inputs.full == 'yes' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the whole app
+        run: bash mac/build.sh
+
+      - name: A real first start with a stand-in package
+        run: bash mac/app/ci-ui-test.sh full dist/AuditionM.app
+
+      - name: Upload pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-start-shots
+          path: build/ui-shots
+          if-no-files-found: warn

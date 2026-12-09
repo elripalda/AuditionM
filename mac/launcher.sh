@@ -74,10 +74,60 @@ log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_DIR/launcher.log"
 }
 
+# ----------------------------------------------------------------------------
+# Native windows
+# ----------------------------------------------------------------------------
+#
+# The app's native part (Contents/MacOS/Audition15) draws every window. It
+# listens on two named pipes in the folder AUDITIONM_UI_DIR: this script writes
+# one request per line to "req" and, for a question, reads one line from "rep".
+# Fields are separated by tabs; a line break inside a field travels as the
+# character \036. Without that folder (command-line use, automated runs) the
+# osascript dialogs further down are used instead.
+
+UI_NL=$'\n'
+UI_RS=$'\036'
+UI_TAB=$'\t'
+
+ui_active() {
+    [ "$NONINTERACTIVE" != "1" ] && [ -n "${AUDITIONM_UI_DIR:-}" ] && [ -n "${AUDITIONM_UI_PID:-}" ] &&
+        [ -p "$AUDITIONM_UI_DIR/req" ] && kill -0 "$AUDITIONM_UI_PID" 2>/dev/null
+}
+
+# ui_send verb [field...]
+ui_send() {
+    local line="$1" field
+    shift
+    for field in "$@"; do
+        field="${field//$UI_TAB/ }"
+        field="${field//$UI_NL/$UI_RS}"
+        line="$line$UI_TAB$field"
+    done
+    printf '%s\n' "$line" >"$AUDITIONM_UI_DIR/req"
+}
+
+# ui_request verb [field...]
+# Sends a question and prints the answer. Gives up if the native part has gone.
+ui_request() {
+    local reply=""
+    exec 9<>"$AUDITIONM_UI_DIR/rep" || return 1
+    if ui_send "$@"; then
+        while ! IFS= read -r -t 2 reply <&9; do
+            kill -0 "$AUDITIONM_UI_PID" 2>/dev/null || break
+        done
+    fi
+    exec 9<&-
+    printf '%s' "${reply//$UI_RS/$UI_NL}"
+}
+
 alert() {
     log "ALERT: $1"
     if [ "$NONINTERACTIVE" = "1" ]; then
         printf '%s\n' "$1" >&2
+        return 0
+    fi
+    if ui_active; then
+        ui_request alert "$1" >/dev/null
         return 0
     fi
     /usr/bin/osascript \
@@ -91,6 +141,14 @@ alert() {
 # ask "message" "default button" "second button" ["third button"]
 # Prints the button that was clicked.
 ask() {
+    if ui_active; then
+        if [ -n "${4:-}" ]; then
+            ui_request ask "$1" "$2" "$3" "$4"
+        else
+            ui_request ask "$1" "$2" "$3"
+        fi
+        return 0
+    fi
     if [ -n "${4:-}" ]; then
         /usr/bin/osascript \
             -e 'on run argv' \
@@ -116,6 +174,10 @@ progress_start() {
         printf '%s\n' "$1" >&2
         return 0
     fi
+    if ui_active; then
+        ui_send progress "$1"
+        return 0
+    fi
     /usr/bin/osascript \
         -e 'on run argv' \
         -e 'activate' \
@@ -126,10 +188,21 @@ progress_start() {
 }
 
 progress_stop() {
+    if ui_active; then
+        ui_send progress-stop
+    fi
     if [ -n "$PROGRESS_PID" ]; then
         kill "$PROGRESS_PID" >/dev/null 2>&1
         wait "$PROGRESS_PID" 2>/dev/null
         PROGRESS_PID=""
+    fi
+}
+
+# progress_update DONE TOTAL
+# Called while a long job advances, so its window can show "N of M".
+progress_update() {
+    if ui_active; then
+        ui_send progress-count "$1" "$2"
     fi
 }
 
@@ -201,6 +274,11 @@ wine_user_dir() {
 
 option_key_held() {
     [ "$NONINTERACTIVE" = "1" ] && return 1
+    # The app's native part has already looked.
+    if [ -n "${AUDITIONM_OPTION_HELD:-}" ]; then
+        [ "$AUDITIONM_OPTION_HELD" = "1" ]
+        return
+    fi
     [ "$(/usr/bin/osascript -l JavaScript -e 'ObjC.import("Cocoa"); ($.NSEvent.modifierFlags & 524288) ? "1" : "0"' 2>/dev/null)" = "1" ]
 }
 
@@ -475,7 +553,10 @@ choose_makers() {
         printf 'Everything (%s plugins)\n' "$total"
         list_makers "$source" | awk -F'\t' '{ printf "%s (%d)\n", $2, $1 }'
     } >"$items"
-    picked="$(/usr/bin/osascript \
+    if ui_active; then
+        picked="$(ui_request makers "$total" "$items")"
+    else
+        picked="$(/usr/bin/osascript \
         -e 'on run argv' \
         -e 'activate' \
         -e 'set shown to {}' \
@@ -490,6 +571,7 @@ choose_makers() {
         "$APP_NAME" "$items" "This Mac has $total effect plugins. Which makers do you want in Audition?
 
 Hold Command to pick more than one. You can change this later from the maintenance menu." 2>/dev/null)"
+    fi
     rm -f "$items"
     [ -n "$picked" ] && [ "$picked" != "cancelled" ] || return 1
     if printf '%s\n' "$picked" | grep -q '^Everything ('; then
@@ -690,6 +772,14 @@ choose_package() {
         printf 'No copy of Audition 1.5 has been imported yet. Run with: --import <Audition15-Transfer.zip>\n' >&2
         return 1
     fi
+    if ui_active; then
+        # The setup window; it answers with the path once Start is pressed.
+        local picked
+        picked="$(ui_request setup)"
+        [ -n "$picked" ] || return 1
+        printf '%s\n' "$picked"
+        return 0
+    fi
     local answer
     answer="$(ask "Welcome to AuditionM.
 
@@ -707,6 +797,39 @@ If your Mac already unzipped it, choose the folder instead." "Choose Zip..." "Ch
             return 1
             ;;
     esac
+}
+
+# check_package <zip or folder>
+# A quick look at what was chosen, without unpacking it, so the setup window
+# can say what is wrong straight away. import_package checks again for real.
+# Returns: 0 ok, 2 cannot open, 3 not a transfer package, 4 not version 1.5, 6 an installer
+check_package() {
+    local src="${1%/}" entry listing manifest ext
+    [ -e "$src" ] || return 2
+    if [ -d "$src" ]; then
+        if [ ! -f "$src/manifest.json" ]; then
+            for entry in "$src"/*/; do
+                if [ -f "${entry}manifest.json" ]; then
+                    src="${entry%/}"
+                    break
+                fi
+            done
+        fi
+        [ -f "$src/manifest.json" ] && [ -f "$src/app/Audition.exe" ] || return 3
+        manifest="$(cat "$src/manifest.json" 2>/dev/null)" || return 2
+    else
+        ext="$(printf '%s' "${src##*.}" | tr 'A-Z' 'a-z')"
+        case "$ext" in
+            exe | msi | iso | dmg) return 6 ;;
+        esac
+        listing="$(/usr/bin/unzip -Z1 "$src" 2>/dev/null)" || return 2
+        entry="$(printf '%s\n' "$listing" | grep -E '^([^/]+/)?manifest\.json$' | head -n 1)"
+        [ -n "$entry" ] || return 3
+        printf '%s\n' "$listing" | grep -Fxq -- "${entry%manifest.json}app/Audition.exe" || return 3
+        manifest="$(/usr/bin/unzip -p "$src" "$entry" 2>/dev/null)" || return 2
+    fi
+    printf '%s' "$manifest" | grep -Eq '"productVersion"[[:space:]]*:[[:space:]]*"1\.5' || return 4
+    return 0
 }
 
 # import_package <zip or folder>
@@ -824,7 +947,15 @@ apply_mac_defaults() {
 
 maintenance_menu() {
     local choice
-    choice="$(/usr/bin/osascript \
+    # The same ten entries in both places.
+    if ui_active; then
+        choice="$(ui_request maintenance "Start Audition" "Save a problem report to the Desktop" \
+            "Turn detailed audio logging on or off" "Switch between the modern and the classic font" \
+            "Show or hide the Audition effect dialog beside plugin windows" \
+            "Choose which plugin makers appear in Audition" "Rebuild the list of Mac plugins" \
+            "Import a transfer package again" "Start over with a fresh setup (keeps a backup)" "Show log files")"
+    else
+        choice="$(/usr/bin/osascript \
         -e 'on run argv' \
         -e 'activate' \
         -e 'set r to choose from list {"Start Audition", "Save a problem report to the Desktop", "Turn detailed audio logging on or off", "Switch between the modern and the classic font", "Show or hide the Audition effect dialog beside plugin windows", "Choose which plugin makers appear in Audition", "Rebuild the list of Mac plugins", "Import a transfer package again", "Start over with a fresh setup (keeps a backup)", "Show log files"} with title (item 1 of argv) with prompt "Maintenance" default items {"Start Audition"}' \
@@ -832,6 +963,7 @@ maintenance_menu() {
         -e 'return item 1 of r' \
         -e 'end run' \
         "$APP_NAME" 2>/dev/null)"
+    fi
     case "$choice" in
         "Start Audition") ;;
         "Save a problem report"*)
@@ -935,6 +1067,11 @@ launch() {
 # Main
 # ----------------------------------------------------------------------------
 
+# Lets a test load the functions above without starting anything.
+if [ "${AUDITIONM_SOURCE_ONLY:-}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 mkdir -p "$LOG_DIR" "$DATA_DIR"
 
 IMPORT_SRC=""
@@ -958,6 +1095,11 @@ while [ $# -gt 0 ]; do
             ;;
         --report)
             collect_report
+            exit $?
+            ;;
+        --check-package)
+            # Used by the setup window: is this a usable transfer package?
+            check_package "${2:-}"
             exit $?
             ;;
         --font)
@@ -1001,37 +1143,84 @@ done
 
 log "launcher start (wrapper $WRAPPER_VERSION, macOS $(/usr/bin/sw_vers -productVersion 2>/dev/null), $(uname -m))"
 
-[ -x "$WINE" ] || fatal "The Wine engine is missing from this app. Please download the app again."
+[ -x "$WINE" ] || fatal "Part of this app is missing. Please download the app again."
 ensure_rosetta || fatal "AuditionM cannot start without Rosetta."
 
 if option_key_held; then
     maintenance_menu
 fi
 
-init_prefix || fatal "First-time setup did not finish."
-
-if [ "$FORCE_IMPORT" = "1" ] || [ ! -f "$INSTALL_DIR/Audition.exe" ]; then
-    if [ -z "$IMPORT_SRC" ]; then
-        IMPORT_SRC="$(choose_package)" || exit 0
+SETUP_SHOWN=0
+if ui_active; then
+    # Native windows. With Audition already in place the splash goes up at
+    # once. Otherwise the setup window asks for the package first, then shows
+    # each step; a package that turns out to be wrong brings its form back.
+    if [ "$FORCE_IMPORT" != "1" ] && [ -f "$INSTALL_DIR/Audition.exe" ]; then
+        ui_send splash
     fi
-    [ -e "$IMPORT_SRC" ] || fatal "Cannot find: $IMPORT_SRC"
-    progress_start "Importing your copy of Audition 1.5..."
-    import_package "$IMPORT_SRC"
-    result=$?
-    progress_stop
-    case "$result" in
-        0) log "import finished" ;;
-        2) fatal "That zip file could not be opened." ;;
-        3) fatal "That is not an Audition 1.5 transfer package. Make it on your Windows PC with tools/package-install.ps1." ;;
-        4) fatal "That package is not Audition 1.5. This app only runs version 1.5." ;;
-        *) fatal "Copying your Audition 1.5 files did not finish." ;;
-    esac
+    while [ "$FORCE_IMPORT" = "1" ] || [ ! -f "$INSTALL_DIR/Audition.exe" ]; do
+        if [ -z "$IMPORT_SRC" ]; then
+            IMPORT_SRC="$(choose_package)" || exit 0
+        fi
+        SETUP_SHOWN=1
+        if [ ! -e "$IMPORT_SRC" ]; then
+            ui_send setup-error "That file is not there any more. Choose it again."
+            IMPORT_SRC=""
+            continue
+        fi
+        ui_send phase prepare
+        init_prefix || fatal "First-time setup did not finish."
+        ui_send phase install
+        import_package "$IMPORT_SRC"
+        result=$?
+        IMPORT_SRC=""
+        case "$result" in
+            0)
+                log "import finished"
+                FORCE_IMPORT=0
+                ;;
+            2) ui_send setup-error "That zip file could not be opened. Copy it from your PC again." ;;
+            3) ui_send setup-error "That is not an Audition 1.5 transfer package. Make one on your Windows PC with tools/package-install.ps1." ;;
+            4) ui_send setup-error "That package is not Audition 1.5. AuditionM only runs version 1.5." ;;
+            *) ui_send setup-error "Copying your Audition 1.5 files did not finish. Check that this Mac has free space, then try again." ;;
+        esac
+    done
+    init_prefix || fatal "First-time setup did not finish."
+else
+    init_prefix || fatal "First-time setup did not finish."
+
+    if [ "$FORCE_IMPORT" = "1" ] || [ ! -f "$INSTALL_DIR/Audition.exe" ]; then
+        if [ -z "$IMPORT_SRC" ]; then
+            IMPORT_SRC="$(choose_package)" || exit 0
+        fi
+        [ -e "$IMPORT_SRC" ] || fatal "Cannot find: $IMPORT_SRC"
+        progress_start "Importing your copy of Audition 1.5..."
+        import_package "$IMPORT_SRC"
+        result=$?
+        progress_stop
+        case "$result" in
+            0) log "import finished" ;;
+            2) fatal "That zip file could not be opened." ;;
+            3) fatal "That is not an Audition 1.5 transfer package. Make it on your Windows PC with tools/package-install.ps1." ;;
+            4) fatal "That package is not Audition 1.5. This app only runs version 1.5." ;;
+            *) fatal "Copying your Audition 1.5 files did not finish." ;;
+        esac
+    fi
 fi
 
 [ "$NO_LAUNCH" = "1" ] && exit 0
 
-# The native stub asked macOS for the microphone before starting this script.
-MIC_STATUS="${AUDITION15_MIC_STATUS:-not checked}"
+# macOS is asked for the microphone by the app's native part: on request when
+# it draws the windows, otherwise before it started this script.
+if ui_active; then
+    MIC_REPLY="$(ui_request mic)"
+    MIC_STATUS="${MIC_REPLY%% *}"
+    INPUT_DEVICE="${MIC_REPLY#* }"
+    [ -n "$MIC_STATUS" ] || MIC_STATUS="not checked"
+else
+    MIC_STATUS="${AUDITION15_MIC_STATUS:-not checked}"
+    INPUT_DEVICE="${AUDITION15_INPUT_DEVICE:-}"
+fi
 printf '%s\n' "$MIC_STATUS" >"$DATA_DIR/.mic-status"
 log "microphone permission: $MIC_STATUS"
 case "$MIC_STATUS" in
@@ -1048,8 +1237,8 @@ esac
 
 # Audition 1.5 assumes an input device exists and shuts itself down when it is
 # asked to record without one. Say so before it happens.
-log "audio input device: ${AUDITION15_INPUT_DEVICE:-not checked}"
-if [ "${AUDITION15_INPUT_DEVICE:-}" = "none" ]; then
+log "audio input device: ${INPUT_DEVICE:-not checked}"
+if [ "$INPUT_DEVICE" = "none" ]; then
     alert "This Mac has no audio input right now: no interface or microphone is connected.
 
 Playback and editing will work. Recording will not. Audition 1.5 shuts itself down if you record with no input.
@@ -1057,7 +1246,13 @@ Playback and editing will work. Recording will not. Audition 1.5 shuts itself do
 To record, connect and switch on your interface, then open Audition again."
 fi
 
+if [ "$SETUP_SHOWN" = "1" ] && ui_active; then
+    ui_send phase plugins
+fi
 apply_font_choice
 start_bridge
 
+if ui_active; then
+    ui_send launching
+fi
 launch "${PASS_ARGS[@]}"
