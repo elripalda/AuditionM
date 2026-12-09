@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks a freshly built "Audition '04.app" as far as is possible without any
+# Checks a freshly built "AuditionM1.5.app" as far as is possible without any
 # Adobe software: Wine starts, a 32-bit Windows program runs, and the first-run
 # import works end to end on a stand-in transfer package.
 #

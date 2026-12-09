@@ -1,5 +1,5 @@
 #!/bin/bash
-# Audition '04 - launcher
+# AuditionM1.5 - launcher
 #
 # Runs your own copy of Adobe Audition 1.5 with the Wine build inside this app.
 # The app contains no Adobe software. Your copy is imported once from the
@@ -8,7 +8,7 @@
 # Written for the bash 3.2 that ships with macOS, using only tools present on
 # a stock Mac (no Xcode, no Homebrew, no Python).
 
-APP_NAME="Audition '04"
+APP_NAME="AuditionM1.5"
 WRAPPER_VERSION="@VERSION@"
 
 RES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -652,7 +652,7 @@ ensure_rosetta() {
         return 1
     fi
     local answer
-    answer="$(ask "Audition '04 needs Apple's Rosetta to run on this Mac.
+    answer="$(ask "AuditionM1.5 needs Apple's Rosetta to run on this Mac.
 
 Install Rosetta now? Installing it means accepting Apple's Rosetta licence terms." "Install Rosetta" "Quit")"
     [ "$answer" = "Install Rosetta" ] || return 1
@@ -664,7 +664,7 @@ Install Rosetta now? Installing it means accepting Apple's Rosetta licence terms
 
 init_prefix() {
     [ -f "$WINEPREFIX/system.reg" ] && return 0
-    progress_start "Setting up Audition '04 for first use.
+    progress_start "Setting up AuditionM1.5 for first use.
 
 This takes a minute or two and only happens once."
     mkdir -p "$DATA_DIR"
@@ -681,7 +681,7 @@ choose_package() {
         return 1
     fi
     local answer
-    answer="$(ask "Welcome to Audition '04.
+    answer="$(ask "Welcome to AuditionM1.5.
 
 To finish setting up, choose the Audition15-Transfer.zip that was made on your Windows PC. It holds your own copy of Audition 1.5 and your settings.
 
@@ -990,7 +990,7 @@ done
 log "launcher start (wrapper $WRAPPER_VERSION, macOS $(/usr/bin/sw_vers -productVersion 2>/dev/null), $(uname -m))"
 
 [ -x "$WINE" ] || fatal "The Wine engine is missing from this app. Please download the app again."
-ensure_rosetta || fatal "Audition '04 cannot start without Rosetta."
+ensure_rosetta || fatal "AuditionM1.5 cannot start without Rosetta."
 
 if option_key_held; then
     maintenance_menu
@@ -1025,9 +1025,9 @@ log "microphone permission: $MIC_STATUS"
 case "$MIC_STATUS" in
     denied | restricted)
         if [ ! -f "$DATA_DIR/.mic-notice" ]; then
-            alert "macOS is not letting Audition '04 use audio inputs, so recording will not work. Playback is not affected.
+            alert "macOS is not letting AuditionM1.5 use audio inputs, so recording will not work. Playback is not affected.
 
-To allow it, open System Settings > Privacy & Security > Microphone and switch on Audition '04 (or Terminal, if you started it from Terminal). Then open Audition again."
+To allow it, open System Settings > Privacy & Security > Microphone and switch on AuditionM1.5 (or Terminal, if you started it from Terminal). Then open Audition again."
             : >"$DATA_DIR/.mic-notice"
         fi
         ;;

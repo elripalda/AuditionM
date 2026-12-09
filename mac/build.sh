@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds "Audition '04.app": this project's launcher plus a pinned Wine build.
+# Builds "AuditionM1.5.app": this project's launcher plus a pinned Wine build.
 # The result contains no Adobe software. Run on macOS: bash mac/build.sh
 set -euo pipefail
 
@@ -16,9 +16,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 SRC="$ROOT/mac"
 WORK="$ROOT/build"
 OUT="$ROOT/dist"
-APP="$OUT/Audition '04.app"
+APP="$OUT/AuditionM1.5.app"
 RES="$APP/Contents/Resources"
-ZIP="$OUT/Audition-04-mac-$VERSION.zip"
+ZIP="$OUT/AuditionM1.5-mac-$VERSION.zip"
 
 rm -rf "$WORK" "$OUT"
 mkdir -p "$WORK" "$OUT" "$APP/Contents/MacOS" "$RES"
@@ -70,7 +70,7 @@ echo "==> Session app (what the Mac shows while Audition is running)"
 # ends up running is the other file. The bundle therefore holds a copy of the
 # real loader. That loader looks for ntdll.so beside itself first, so a link
 # to it sits there too; everything else Wine finds from ntdll.so's real place.
-SESSION="$RES/Audition '04.app"
+SESSION="$RES/AuditionM1.5.app"
 UNIXLIB="$RES/wine/lib/wine/x86_64-unix"
 test -f "$UNIXLIB/wine"
 test -f "$UNIXLIB/ntdll.so"
