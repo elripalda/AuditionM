@@ -220,10 +220,18 @@ awk 'BEGIN { for (i = 1; i <= 1200; i++) printf "Plugin %04d\t%s\n", i, (i <= 60
 WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 : >"$T/app.log"
 : >"$T/open-reply.txt"
+# Audition lives in "Program Files (x86)" and may be handed a file to open:
+# start the stand-in from a path with spaces and brackets, with such an argument.
+SPACED="$T/Program Files (x86)/Stand In 1.5"
+mkdir -p "$SPACED"
+cp "$T/menuapp.exe" "$SPACED/menuapp.exe"
 MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
     AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" AUDITIONM_REFRESH_EFFECTS=1 \
-    "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run.log" 2>&1 &
+    "$LAUNCH" --shim-run "$(to_z "$SPACED/menuapp.exe")" "$(to_z "$T/a file to open.wav")" >"$T/run.log" 2>&1 &
 RUN_PID=$!
+wait_for '^ARGUMENTS' "$T/app.log" 60
+grep '^ARGUMENTS' "$T/app.log" | tr -d '\r' | sed 's/^/    /'
+grep -q '^ARGUMENTS .*a file to open\.wav' "$T/app.log"
 wait_for '^LAYOUT' "$T/app.log" 60
 # Told that the plugin list changed, the shim chooses the program's refresh command by itself.
 wait_for 'COMMAND id=951 source=0' "$T/app.log" 20

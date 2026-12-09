@@ -25,14 +25,16 @@ run if Windows program files are committed.
 | Mac Audio Unit effects inside Audition | Works through the plugin bridge, including third-party plugins. Experimental. |
 | A plugin's own window | Opens as a separate Mac window. Passes the automated test with Apple's plugins; third-party plugins not yet confirmed. |
 | Modern dialog and menu font | On by default, switchable. New; some labels may need tuning. |
+| Audition's menus in the Mac menu bar, with no menu strip left in its window | New. Passes the automated test on a Mac with a stand-in program; not yet confirmed with Audition itself. |
+| Title bars in the colour of their window, the app's own icon in the Dock | New, same state. |
+| The Mac's own file window for Open and Insert | New, same state. Hold Option while choosing the command to get the Windows one. |
+| Mac plugins sorted by maker in the Effects menu | New, same state. |
 
 Known limits:
 
-- Audition 1.5 stops listing plugins after roughly 900 entries, so on a Mac
-  with many plugins you choose which makers to show.
-- Audition's menus are inside its window, not in the Mac menu bar.
-- What Audition paints itself (waveform, toolbar, track controls) looks as it
-  did in 2004.
+- What Audition paints itself (waveform, toolbar, track controls, dialogs,
+  right-click menus) looks as it did in 2004.
+- Save windows are Audition's own, because they carry its format options.
 - Only tested on Apple silicon. The app needs Rosetta, which Apple supports
   through macOS 27.
 
@@ -89,14 +91,16 @@ Audition 1.5 can only load 32-bit Windows VST plugins. To let it use the Audio
 Units on the Mac, the app makes a small stand-in VST for each one and runs a
 helper that hosts the real plugin.
 
-- At first start the app looks at the effect plugins on the Mac. With more
-  than 150 it first asks which makers you want. Each plugin is examined once
-  and remembered.
-- In Audition, use **Effects > Refresh Effects List**. The plugins appear under
-  **Effects > VST**.
-- Opening one shows the plugin's own window on the Mac screen, floating above
-  Audition. Audition's dialog keeps Preview, OK and Presets, with a button to
-  bring the plugin's window back if you close it.
+- At first start the app looks at the effect plugins on the Mac. Each plugin
+  is examined once and remembered; with several hundred this takes a few
+  minutes.
+- Many makers ship one plugin several times over: mono, mono to stereo and
+  stereo. Audition asks an effect for stereo in and stereo out, so only those
+  get a stand-in.
+- The plugins appear under **Effects > VST**, sorted by maker. When the list
+  has changed, the app chooses **Effects > Refresh Effects List** for you.
+- Opening one shows the plugin's own window on the Mac screen, with Preview,
+  Cancel, OK and Presets. Audition's own effect dialog is hidden meanwhile.
 - If the helper is not running, a stand-in passes audio through unchanged.
 
 ## Good to know
@@ -109,6 +113,30 @@ helper that hosts the real plugin.
   ```bash
   "/Applications/AuditionM.app/Contents/MacOS/Audition15" --font "Verdana"
   "/Applications/AuditionM.app/Contents/MacOS/Audition15" --font classic
+  ```
+
+- **Menus:** Audition's menus are in the Mac menu bar. Quit is in the
+  AuditionM menu, as in any Mac app, and so is Audition's Settings. Shortcuts
+  are shown beside the items; pressing one is handled by Audition itself, as
+  always.
+- **Switching a piece off:** each of these is an empty file in
+  `~/Library/Application Support/Audition 1.5`. Make it to switch the piece
+  off, delete it to switch it back on, then open the app again.
+
+  | File | Effect |
+  |---|---|
+  | `.keep-window-menu` | Audition's menu strip stays in its window as well |
+  | `.no-title-tint` | Title bars keep the standard Mac look |
+  | `.classic-open-window` | Open and Insert use the Windows file window |
+  | `.flat-plugin-list` | Mac plugins in one long list instead of by maker |
+  | `.all-plugin-variants` | Mono and mono-to-stereo copies of plugins are listed too |
+  | `.program-icon` | The Dock shows the icon stored in Audition itself |
+  | `.no-shim` | All of the above off: Audition as it looks on Windows |
+
+  For example, in Terminal:
+
+  ```bash
+  touch "$HOME/Library/Application Support/Audition 1.5/.classic-open-window"
   ```
 
 - **Recording:** connect and select your audio interface before opening the
@@ -132,7 +160,12 @@ On a Mac with the Xcode command line tools and Homebrew (for `mingw-w64`):
 bash mac/build.sh
 bash mac/ci-smoke-test.sh "dist/AuditionM.app"
 bash bridge/ci-bridge-test.sh "dist/AuditionM.app"
+bash shim/ci-shim-test.sh "dist/AuditionM.app"
 ```
+
+The last one drives the Mac menu bar through System Events, so the terminal
+needs Accessibility permission for it. The layered icon needs Xcode 26 or
+later; without it the build uses the single-picture icon.
 
 GitHub Actions does the same on every push to `main` and prepares a draft
 release for every tag that starts with `v`.
@@ -149,6 +182,11 @@ release for every tag that starts with `v`.
 | `bridge/win/` | The stand-in VST (32-bit Windows DLL) and a small test host |
 | `bridge/mac/aubridge_host.m` | The helper that hosts Audio Units and shows their windows |
 | `bridge/protocol.h` | How the two halves of the bridge talk (TCP on this Mac only) |
+| `shim/win/` | A small Windows library that runs inside Audition (menus, window, file window) and the program that starts Audition with it |
+| `shim/mac/shim_unix.m` | That library's Mac half: the Mac menu bar, title bars, Dock icon, file window |
+| `shim/shim_protocol.h` | How the two halves of the shim talk |
+| `shim/test/`, `shim/ci-shim-test.sh` | A stand-in Windows program and the automated test that drives the Mac menu bar |
+| `mac/AppIcon.icon` | The icon in the layered form macOS 26 draws for light, dark, clear and tinted looks |
 
 ## Licences and credits
 

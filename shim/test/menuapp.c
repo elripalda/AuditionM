@@ -274,6 +274,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         return 1;
     }
     note("START");
+    note("ARGUMENTS %s", command_line);
     SetTimer(hwnd, TIMER_LAYOUT, 3000, NULL);
     SetTimer(hwnd, TIMER_QUIT, (UINT)env_number("MENUAPP_SECONDS", 60) * 1000, NULL);
     if (!hidden) {

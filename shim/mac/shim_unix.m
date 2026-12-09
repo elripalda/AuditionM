@@ -144,6 +144,7 @@ static BOOL isMine(NSMenuItem *item) {
 @property(nonatomic, strong) NSImage *appIcon;
 @property(nonatomic) BOOL ownIcon;
 @property(nonatomic) NSUInteger iconResets;
+@property(nonatomic) NSUInteger shownMenus;
 @property(nonatomic, strong) NSHashTable<NSMenu *> *openMenus;
 @property(nonatomic) uint32_t settingsCommand; /* the program's own Settings command, 0 if it has none */
 @property(nonatomic, strong) NSMenuItem *settingsItem;
@@ -686,7 +687,10 @@ static BOOL isMine(NSMenuItem *item) {
     }
     self.syncing = NO;
     applied_sequence = sequence;
-    mac_log(@"menu bar shows %lu menus", (unsigned long)nodes.count);
+    if (nodes.count != self.shownMenus) { /* say so when it changes, not at every refresh */
+        self.shownMenus = nodes.count;
+        mac_log(@"menu bar shows %lu menus", (unsigned long)nodes.count);
+    }
 }
 
 /* ---- menu callbacks ------------------------------------------------------ */

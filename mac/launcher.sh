@@ -687,7 +687,14 @@ start_bridge() {
         export AUBRIDGE_KEEP_DIALOG=1
     fi
     # The helper ends by itself when the app's main process ($PPID) has gone.
-    "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$PPID" >>"$LOG_DIR/bridge.log" 2>&1 &
+    # A plugin's window belongs to the helper. Named like the session (see
+    # name_session), the menu bar keeps saying AuditionM while such a window
+    # is in front, instead of the helper's file name.
+    if [ -x "$SESSION_EXE" ]; then
+        CFProcessPath="$SESSION_EXE" "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$PPID" >>"$LOG_DIR/bridge.log" 2>&1 &
+    else
+        "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$PPID" >>"$LOG_DIR/bridge.log" 2>&1 &
+    fi
     log "bridge: helper started on port $BRIDGE_PORT"
 }
 
@@ -869,6 +876,36 @@ apply_mac_defaults() {
     run_wine regedit /S "$(to_z "$file")" || log "warning: applying Mac defaults failed"
 }
 
+# Experimental: runs the user's own Audition 1.5 installer inside the app's
+# Windows environment, in place of importing a transfer package. Adobe's
+# installer shows its own windows and asks for the serial number itself.
+# Returns: 0 ok, 1 not found, 2 the installer ran but left no Audition.exe
+run_installer() {
+    local src="$1" found
+    [ -f "$src" ] || return 1
+    log "running an installer: $(basename "$src")"
+    case "$src" in
+        *.msi | *.MSI)
+            "$WINE" msiexec /i "$(to_z "$src")" >>"$LOG_DIR/setup.log" 2>&1
+            ;;
+        *)
+            # Installers look for their other files beside themselves.
+            (cd "$(dirname "$src")" && "$WINE" "$(to_z "$src")" >>"$LOG_DIR/setup.log" 2>&1)
+            ;;
+    esac
+    "$WINESERVER" -w >/dev/null 2>&1
+    if [ ! -f "$INSTALL_DIR/Audition.exe" ]; then
+        # Installed somewhere else on the C: drive: make the usual place lead there.
+        found="$(find "$WINEPREFIX/drive_c" -iname 'Audition.exe' -not -path '*/windows/*' 2>/dev/null | head -n 1)"
+        [ -n "$found" ] || return 2
+        mkdir -p "$(dirname "$INSTALL_DIR")"
+        ln -s "$(dirname "$found")" "$INSTALL_DIR"
+    fi
+    log "installer finished; Audition.exe is in place"
+    apply_mac_defaults
+    return 0
+}
+
 maintenance_menu() {
     local choice
     choice="$(/usr/bin/osascript \
@@ -1048,6 +1085,11 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --no-launch) NO_LAUNCH=1 ;;
+        --install)
+            # Experimental: set up from the user's own Audition 1.5 installer.
+            INSTALLER_SRC="${2:-}"
+            shift
+            ;;
         --after-exit)
             after_exit "${2:-0}"
             exit 0
@@ -1118,6 +1160,15 @@ if option_key_held; then
 fi
 
 init_prefix || fatal "First-time setup did not finish."
+
+if [ -n "${INSTALLER_SRC:-}" ]; then
+    run_installer "$INSTALLER_SRC"
+    case "$?" in
+        0) ;;
+        1) fatal "Cannot find the installer: $INSTALLER_SRC" ;;
+        *) fatal "The installer finished, but Audition 1.5 was not found afterwards. The log is setup.log." ;;
+    esac
+fi
 
 if [ "$FORCE_IMPORT" = "1" ] || [ ! -f "$INSTALL_DIR/Audition.exe" ]; then
     if [ -z "$IMPORT_SRC" ]; then

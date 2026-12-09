@@ -71,7 +71,10 @@ fi
 echo "==> The app's own stand-ins (made by the launcher, connecting on first use)"
 kill "$HELPER" 2>/dev/null || true
 wait "$HELPER" 2>/dev/null || true
-"$APP/Contents/Resources/bridge/aubridge-host" --port "$PORT" >"$OUT/helper2.log" 2>&1 &
+# Started the way the launcher starts it: named like the session, so the menu
+# bar says AuditionM while a plugin's window is in front.
+CFProcessPath="$APP/Contents/Resources/AuditionM.app/Contents/MacOS/AuditionM" \
+    "$APP/Contents/Resources/bridge/aubridge-host" --port "$PORT" >"$OUT/helper2.log" 2>&1 &
 HELPER=$!
 for _ in $(seq 1 50); do
     grep -q LISTENING "$OUT/helper2.log" 2>/dev/null && break

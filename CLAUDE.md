@@ -19,8 +19,10 @@ language and give numbered steps.
   it. The app imports the user's copy on the Mac from a private zip.
 - Never print or quote registry values from a Windows install; the install
   record contains the user's name and serial. List key and value *names* only.
-- Do not patch, bypass or fake Audition's registration check. The user's own
-  install record is carried over as-is; that is the only supported approach.
+- Do not patch, bypass or fake Audition's registration check. Either the
+  user's own install record is carried over as-is, or Adobe's own installer
+  is run with the user's own serial number (`--install`, experimental and
+  untried). Nothing else.
 - This repository is public. Keep personal details about any user's machines,
   plugins or accounts out of files, commit messages and logs.
 
@@ -166,7 +168,8 @@ Learned from real use:
 - Logs: `~/Library/Logs/Audition 1.5/` (`launcher.log`, `setup.log`,
   `bridge.log`, `wine.log` for the last run, `wine.1.log` to `wine.5.log`).
 - Useful commands (the stub passes arguments to the launcher):
-  `--report`, `--import <zip>`, `--no-launch`, `--font modern|classic`,
+  `--report`, `--import <zip>`, `--install <installer>`, `--no-launch`,
+  `--font modern|classic`, `--shim-run <program>`,
   `--bridge-setup`, `--wine <args>`, `--wine-main <args>`, `--version`.
 - Detailed audio logging: create `.detailed-logging` in the data folder.
 
