@@ -33,6 +33,9 @@ language and give numbered steps.
 | `mac/launcher.sh` | `Contents/Resources` | First-run setup of the Wine prefix, import of the transfer zip, keyboard and font settings, plugin stand-ins, log rotation, problem reports, then `exec`s Wine with `Audition.exe`. bash 3.2, stock macOS tools only. |
 | `mac/build.sh` | CI or a Mac | Downloads the pinned Wine build (URL and sha256 at the top), builds the bridge, assembles and ad-hoc signs the app, zips it. |
 | `mac/ci-smoke-test.sh`, `bridge/ci-bridge-test.sh` | CI | Test everything possible without Adobe files, using placeholder packages and Apple's own Audio Units. |
+| `shim/win/` | Inside Audition | `auditionm.dll` (`shim.c`, `openfile.c`), a 32-bit library of our own that the running Audition loads, and `auditionm-start.exe` (`start.c`), which starts Audition and has it load the library. See "In-app shim". |
+| `shim/mac/shim_unix.m` | Inside the Wine process | The library's Mac half (`auditionm.so`): the Mac menu bar, title bar colours, the Dock icon, the Mac file window. |
+| `shim/test/menuapp.c`, `shim/ci-shim-test.sh` | CI | A stand-in Windows program with menus, and a test that drives the Mac menu bar through System Events and takes screenshots. |
 | `.github/workflows/build.yml` | GitHub Actions | Builds and tests on every push to `main` and on manual runs; a tag starting with `v` also makes a draft release. |
 
 Wine engine: Gcenx `wine-stable-11.0_1-macos-x64` (Intel build, runs through
@@ -50,6 +53,76 @@ says it is their own. `mac/AppIcon-1024.png` is the app icon made from it;
 `docs/card.png` is the card at the top of the README, sized for GitHub's social
 preview. The waveform backdrop is `docs/brand/wave.svg`. The look: black
 waveform display, mint green `#4fe3a1`, dark glass panels, serif wordmark.
+
+## In-app shim (`shim/`)
+
+What makes the running Audition behave like a Mac app. Nothing in Audition's
+files or code is changed: the library only uses what Windows offers any
+program, and the one code jump it writes is in Wine's own library.
+
+How it gets there:
+
+- `auditionm.dll` is built with mingw and then given Wine's marker (the text
+  `Wine builtin DLL` at byte 64). Wine lets only libraries with that marker
+  call into a Mac half. The marked library sits in Wine's
+  `lib/wine/i386-windows/`, its Mac half in `lib/wine/x86_64-unix/` under the
+  same name with `.so`; the launcher also copies the library into the prefix's
+  `syswow64`, because Wine loads one of its own libraries by name only when a
+  file of that name is found the Windows way.
+- The launcher starts `auditionm-start.exe "<path>\Audition.exe"`. It starts
+  the program normally, then has it run `LoadLibraryW("auditionm.dll")` on a
+  thread of its own, waits, and exits with the program's exit code.
+- The two halves talk through Wine's "unix call" gate (`shim/shim_protocol.h`):
+  the Windows half looks up `__wine_unix_call_dispatcher` in ntdll and asks
+  `NtQueryVirtualMemory` (class 1000) for its Mac half's handle.
+
+What it does:
+
+- **Menus.** A thread of the library finds the main window (titled, unowned,
+  with a menu bar), reads the whole menu as text lines and hands it to the Mac
+  half, which keeps matching items in the Mac menu bar after the application
+  menu. Choosing one posts the same `WM_COMMAND` the window's menu would. When
+  a Mac menu is about to show, the Windows half sends the window
+  `WM_INITMENUPOPUP` first, because programs of that time set item states only
+  then; the Mac side waits up to 90 ms for the answer.
+- **No menu strip in the window.** The main window is subclassed and its
+  `WM_NCCALCSIZE` answer moved up by the menu bar's height. The menu stays
+  attached, so the program keeps working with it.
+- **Shortcuts** are shown beside items only while their menu is open. A menu
+  item that carries a shortcut takes that key press for itself (the delegate
+  method that should prevent it does not), and the press has to reach the
+  program, which handles its own shortcuts.
+- **Mac habits.** The first menu's trailing Exit is not shown; Quit in the
+  application menu posts `WM_CLOSE` to the main window. A command titled
+  "Settings..." is also offered in the application menu. The Mac driver's own
+  Window menu is hidden when the program has one.
+- **Plugins by maker.** The launcher writes `plugin-groups.txt` (name, maker);
+  a menu holding 24 or more of those names is shown as one submenu per maker.
+- **Title bars** take the colour sampled from the top of each window.
+- **Dock icon**: the app's own, in place of the one in the Windows program.
+- **Open and Insert** show the Mac file window: a five-byte jump at the start
+  of Wine's `GetOpenFileNameA/W` leads to the library; Wine's own function is
+  used when Option is held. Save windows are untouched.
+
+Switches, as empty files in the data folder: `.no-shim`, `.keep-window-menu`,
+`.no-title-tint`, `.classic-open-window`, `.flat-plugin-list`, `.program-icon`.
+The shim writes `shim.log`, and what it read from the menu bar to `menu.log`,
+in the log folder.
+
+Testing it:
+
+- On the Windows PC used for development: `clang --target=i686-pc-windows-msvc
+  -fsyntax-only` checks the Windows half; a native build with the MSYS2 ucrt64
+  gcc runs the stand-in program hidden (`MENUAPP_HIDDEN=1`,
+  `MENUAPP_LOAD_SHIM=<dll>`) to check menu reading and the menu strip.
+- On GitHub's Macs (macOS 26, with a real screen session):
+  `shim/ci-shim-test.sh` starts the stand-in program through
+  `--shim-run`, reads and clicks the Mac menu bar with System Events, and
+  uploads screenshots as the `shim-shots` artifact. Dispatch with
+  `-f tests=shim` to run only this test.
+
+Not yet seen with Audition itself: everything above is verified with the
+stand-in program only.
 
 ## Plugin bridge (`bridge/`)
 
@@ -71,9 +144,17 @@ named `main` (never `VSTPluginMain`).
 
 Learned from real use:
 
-- Audition 1.5 lists the stand-ins under Effects > VST and stops listing after
-  roughly 900 plugins, hence the maker chooser (`plugin-makers.txt` in the data
-  folder, one maker per line; empty or missing means all).
+- On the owner's Mac, Effects > VST showed only part of a list of about 1100
+  stand-ins. Why is not established; the long menu is laid out in columns, and
+  columns past the screen edge cannot be reached, which would explain it. The
+  Mac menu bar shows a list of any length (tested with 1200) and sorts it by
+  maker.
+- Many makers ship one plugin as several Audio Units (mono, mono to stereo,
+  stereo). Audition files mono-only effects under "Unsupported", so only the
+  ones that can run stereo in and out get a stand-in (`layout=` in what
+  `--describe` prints; `.all-plugin-variants` in the data folder lists all).
+- Nobody is asked to choose makers any more. `plugin-makers.txt` still limits
+  the list for those who want that (maintenance menu).
 - Some plugins print their own messages to standard output while loading;
   `--describe` writes its answer to a saved copy of standard output.
 - Third-party Audio Units process audio correctly through the bridge.
@@ -97,36 +178,55 @@ Learned from real use:
 - The name macOS shows: Wine starts itself again from `lib/wine/x86_64-unix`,
   so macOS would call the running Audition "wine". The launcher sets
   `CFProcessPath` to the session bundle's executable, and a copy of the
-  Info.plist sits beside the real loader. CI prints the name macOS registers
-  and the menu bar title; both read "AuditionM" there. Not yet confirmed on a
-  user's Mac.
-- The Option-key maintenance menu, the Dock name and icon, and the maker
-  chooser window have not been confirmed on a real Mac.
+  Info.plist sits beside the real loader. On GitHub's Macs the registered
+  name, the menu bar title and the Dock tile all read AuditionM. Not yet
+  confirmed on a user's Mac.
+- A user who keeps the app in the Dock may see two tiles while it runs: the
+  kept one, and the session's. Untested.
+- The Option-key maintenance menu and the maker chooser window have not been
+  confirmed on a real Mac.
 - The report summary reads only `wine.log`; a failed run may be in
   `wine.1.log` if Audition was reopened.
 
-## Planned work
+## Road to 1.0
 
-1. Confirm plugin windows with third-party plugins; fix what that turns up.
-2. Tune the modern font (label clipping), and look at sharper text.
-3. Audition's menus in the Mac menu bar, then removing the in-window menu.
-4. The standard Mac file window for Open and Insert (Save dialogs carry
-   Audition's format options, so they stay).
+The owner wants one deliberate first public release, 1.0, that feels like a
+Mac app, with every Mac plugin reachable and no visible trace of Wine.
+
+1. In-app shim (menu bar, no window menu strip, title bar colour, Dock icon,
+   plugins by maker, Mac file window): built, passing on GitHub's Macs with
+   the stand-in program. Needs a run with Audition on the owner's Mac.
+2. Native first-run setup, progress and launch splash in place of the script
+   dialogs: being built on branch `feature/native-shell`.
+3. Setting up straight from the owner's Audition 1.5 installer and serial
+   number, as on the setup screen design: not started. Needs the installer
+   to be tried under Wine on the owner's Mac; the transfer package route
+   stays as the one known to work.
+4. Double-click an audio file or session in Finder to open it.
+5. Then: sharper text, the program's right-click menus, and whatever the
+   owner's test run turns up.
+
+Wine is LGPL: its name may disappear from everyday use, but the credits
+(About window, README) must keep naming it and where its source is.
 
 ## Working conventions
 
-- `main` is the working branch. A tag `vX.Y.Z` makes CI build, test and create
+- `main` is the working branch; larger pieces are built on `feature/...`
+  branches and tested with a manual run of the workflow on that branch
+  (`gh workflow run build.yml --ref <branch>`). A tag `vX.Y.Z` makes CI build, test and create
   a draft release, which only the owner can see and download (signed in to
   GitHub). Nothing is public yet by the owner's choice: the first public
   release is to be a deliberate one, published by the owner or on their word.
   Earlier public test releases and their tags were removed.
-- GitHub allows 5000 API requests an hour. Watch builds sparingly (a request
-  or two every couple of minutes), or status checks stop working for an hour.
+- GitHub allows 5000 API requests an hour per account, and other tools using
+  the same account draw on it too. Watch builds sparingly: one request a
+  minute, never `gh run watch`. When a call is refused, wait for the reset.
 - GitHub's Apple silicon runners are sometimes out of capacity ("job was not
   acquired by Runner"); rerun. Intel runners do not work: Wine setup hangs.
 - Every app change costs a user a 300 MB download and a reinstall. Batch
   fixes, and get diagnostic data before building when one command can give it.
 - Commands typed into a shell heredoc have had doubled backslashes halved on
-  the way in. After writing any file where backslash counts matter, check the
-  bytes.
+  the way in, which has also turned an intended `\0` or `\u2026` into the
+  real character. Write such text with the file tools, not through a
+  heredoc, and check the bytes afterwards.
 - Commit messages end with a `Co-Authored-By` line for Claude.

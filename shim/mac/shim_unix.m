@@ -142,8 +142,12 @@ static BOOL isMine(NSMenuItem *item) {
 @property(nonatomic) time_t pluginMakersStamp;
 @property(nonatomic, copy) NSString *lastGrouping;
 @property(nonatomic, strong) NSImage *appIcon;
-@property(nonatomic) BOOL iconMissing;
+@property(nonatomic) BOOL ownIcon;
+@property(nonatomic) NSUInteger iconResets;
 @property(nonatomic, strong) NSHashTable<NSMenu *> *openMenus;
+@property(nonatomic) uint32_t settingsCommand; /* the program's own Settings command, 0 if it has none */
+@property(nonatomic, strong) NSMenuItem *settingsItem;
+@property(nonatomic, strong) NSMenuItem *settingsSeparator;
 + (AMShim *)shared;
 - (void)start;
 - (void)applyPending;
@@ -185,24 +189,20 @@ static BOOL isMine(NSMenuItem *item) {
 
 /*
  * The Mac driver gives the running program the icon stored in the Windows
- * program file. Show the app's own icon in the Dock and the app switcher
- * instead, and put it back whenever the driver sets its own again.
+ * program file. Take that away again, so the Dock and the app switcher show
+ * the app's own icon, which follows light and dark mode. The driver may set
+ * its icon more than once, so this is checked now and then; the count is a
+ * guard against going back and forth forever.
  */
 - (void)applyIcon {
-    if (self.appIcon == nil) {
-        const char *path = getenv("AUDITIONM_ICON");
-        if (path == NULL || self.iconMissing) {
-            return;
-        }
-        self.appIcon = [[NSImage alloc] initWithContentsOfFile:@(path)];
-        if (self.appIcon == nil) {
-            self.iconMissing = YES;
-            mac_log(@"the app icon could not be read");
-            return;
-        }
+    if (!self.ownIcon || self.iconResets > 40 || [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+        return;
     }
-    if ([NSApp activationPolicy] == NSApplicationActivationPolicyRegular && NSApp.applicationIconImage != self.appIcon) {
-        NSApp.applicationIconImage = self.appIcon;
+    NSImage *current = NSApp.applicationIconImage;
+    if (self.appIcon == nil || current != self.appIcon) {
+        NSApp.applicationIconImage = nil; /* nil means: the icon the app bundle declares */
+        self.appIcon = NSApp.applicationIconImage;
+        self.iconResets++;
     }
 }
 
@@ -544,6 +544,45 @@ static BOOL isMine(NSMenuItem *item) {
     }
 }
 
+/* The command of the first plain item, anywhere in the menus, with one of these titles. */
+- (uint32_t)commandTitled:(NSArray<NSString *> *)titles in:(NSArray<AMNode *> *)items {
+    for (AMNode *node in items) {
+        if (node.flags & SHIM_ITEM_SEPARATOR) {
+            continue;
+        }
+        if (node.flags & SHIM_ITEM_SUBMENU) {
+            uint32_t found = [self commandTitled:titles in:node.children];
+            if (found != 0) {
+                return found;
+            }
+        } else if (node.commandId != 0 && [titles containsObject:node.title.lowercaseString]) {
+            return node.commandId;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Two Mac habits. Quit lives in the application menu, so the program's own
+ * Exit at the end of its first menu is not shown a second time. And the
+ * program's Settings command is also offered in the application menu, where
+ * a Mac user looks for it.
+ */
+- (void)followMacHabits:(NSMutableArray<AMNode *> *)top {
+    NSMutableArray<AMNode *> *first = top.firstObject.children;
+    AMNode *last = first.lastObject;
+    NSString *title = last.title.lowercaseString;
+
+    if (last != nil && (last.flags & (SHIM_ITEM_SEPARATOR | SHIM_ITEM_SUBMENU)) == 0 &&
+        ([title isEqualToString:@"exit"] || [title isEqualToString:@"quit"])) {
+        [first removeLastObject];
+        while (first.count > 0 && (first.lastObject.flags & SHIM_ITEM_SEPARATOR)) {
+            [first removeLastObject];
+        }
+    }
+    self.settingsCommand = [self commandTitled:@[ @"settings...", @"settings…", @"preferences...", @"preferences…" ] in:top];
+}
+
 /* Mac conventions around the mirrored menus. Safe to run after every sync. */
 - (void)arrangeExtras {
     NSMenu *mainMenu = NSApp.mainMenu;
@@ -598,8 +637,16 @@ static BOOL isMine(NSMenuItem *item) {
                 item.keyEquivalentModifierMask = NSEventModifierFlagCommand;
             }
         }
+        /* Settings, shown only while the program has such a command. */
+        self.settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(openSettings:) keyEquivalent:@","];
+        self.settingsItem.target = self;
+        self.settingsSeparator = [NSMenuItem separatorItem];
+        [appMenu insertItem:self.settingsItem atIndex:2];
+        [appMenu insertItem:self.settingsSeparator atIndex:3];
         objc_setAssociatedObject(appMenu, &kExtrasKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    self.settingsItem.hidden = (self.settingsCommand == 0);
+    self.settingsSeparator.hidden = (self.settingsCommand == 0);
 }
 
 /* Shows the newest menu text, if there is one that is not showing yet. Main thread only. */
@@ -628,6 +675,7 @@ static BOOL isMine(NSMenuItem *item) {
     NSMutableArray<AMNode *> *nodes = text != nil ? [[self parse:text] mutableCopy] : [NSMutableArray array];
     [self loadPluginMakers];
     [self groupPluginsIn:nodes under:@"menu bar"];
+    [self followMacHabits:nodes];
     self.syncing = YES;
     @try {
         [self syncMenu:mainMenu withNodes:nodes insertAt:1];
@@ -652,6 +700,13 @@ static BOOL isMine(NSMenuItem *item) {
         post_event(SHIM_EVENT_QUIT, 0, 0, 0);
     } else {
         [NSApp terminate:sender];
+    }
+}
+
+- (void)openSettings:(id)sender {
+    (void)sender;
+    if (self.settingsCommand != 0) {
+        post_event(SHIM_EVENT_COMMAND, self.settingsCommand, 0, 0);
     }
 }
 
@@ -888,7 +943,9 @@ static uint32_t open_next_token;
     NSString *forced = reply_file != NULL ? [NSString stringWithContentsOfFile:@(reply_file) encoding:NSUTF8StringEncoding error:NULL] : nil;
     forced = [forced stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (forced.length > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+          mac_log(@"file window before the test answers: visible=%d key=%d size=%.0fx%.0f", panel.isVisible, panel.isKeyWindow,
+                  panel.frame.size.width, panel.frame.size.height);
           request.forcedAnswer = forced;
           [panel cancel:nil];
         });
@@ -1030,6 +1087,7 @@ static NTSTATUS shim_hello(void *args) {
     dispatch_async(dispatch_get_main_queue(), ^{
       AMShim *shim = [AMShim shared];
       shim.tintTitleBars = tint;
+      shim.ownIcon = getenv("AUDITIONM_OWN_ICON") != NULL;
       [shim start];
     });
     return STATUS_SUCCESS;

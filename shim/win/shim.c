@@ -52,6 +52,9 @@ static WNDPROC frame_proc;  /* its window procedure before ours */
 static BOOL frame_unicode;
 static BOOL hide_window_menu = TRUE;
 static BOOL tint_title_bars = TRUE;
+static BOOL refresh_effects;
+static BOOL frame_disabled; /* a dialog has the main window disabled: its menus must not work */
+static DWORD frame_attached_at;
 
 static char *menu_text;
 static size_t menu_len, menu_cap;
@@ -266,6 +269,10 @@ static void serialize_menu(HMENU menu, int depth) {
         if (title_len == 0 && !(flags & SHIM_ITEM_SEPARATOR)) {
             flags |= SHIM_ITEM_NO_TEXT;
         }
+        /* While a dialog is up, Windows lets nobody use the window's menu. Show that. */
+        if (frame_disabled && !(flags & (SHIM_ITEM_SEPARATOR | SHIM_ITEM_SUBMENU))) {
+            flags |= SHIM_ITEM_DISABLED;
+        }
 
         snprintf(head, sizeof(head), "%d\t%u\t%u\t%u\t", depth, flags, info.hSubMenu ? 0u : (unsigned)info.wID,
                  (unsigned)(UINT_PTR)info.hSubMenu);
@@ -279,6 +286,69 @@ static void serialize_menu(HMENU menu, int depth) {
         if (info.hSubMenu != NULL) {
             serialize_menu(info.hSubMenu, depth + 1);
         }
+    }
+}
+
+/* The command of the first plain item, anywhere below this menu, that has this title. 0 if none. */
+static UINT command_titled(HMENU menu, const WCHAR *wanted, int depth) {
+    int count = GetMenuItemCount(menu);
+    int i;
+
+    for (i = 0; i < count && depth <= MAX_MENU_DEPTH; i++) {
+        WCHAR raw[512], title[512];
+        const WCHAR *shortcut;
+        int title_len, shortcut_len;
+        MENUITEMINFOW info;
+
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING;
+        info.dwTypeData = raw;
+        info.cch = ARRAY_SIZE(raw) - 1;
+        raw[0] = 0;
+        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info)) {
+            continue;
+        }
+        raw[ARRAY_SIZE(raw) - 1] = 0;
+        if (info.hSubMenu != NULL) {
+            UINT found = command_titled(info.hSubMenu, wanted, depth + 1);
+            if (found != 0) {
+                return found;
+            }
+            continue;
+        }
+        split_item_text(raw, title, &title_len, &shortcut, &shortcut_len);
+        title[title_len] = 0;
+        if (title_len > 0 && lstrcmpiW(title, wanted) == 0) {
+            return info.wID;
+        }
+    }
+    return 0;
+}
+
+/*
+ * When the launcher has just changed the set of Mac plugins, the program has
+ * to look at its plugin folders again; in Audition that is Effects > Refresh
+ * Effects List. Choose it once, a little after the main window is up, so
+ * nobody has to remember to.
+ */
+static void refresh_effects_once(void) {
+    static BOOL done;
+    UINT command;
+
+    if (done || !refresh_effects || frame == NULL || !IsWindowVisible(frame) || !IsWindowEnabled(frame)) {
+        return;
+    }
+    if (GetTickCount() - frame_attached_at < 5000) {
+        return;
+    }
+    done = TRUE;
+    command = GetMenu(frame) ? command_titled(GetMenu(frame), L"Refresh Effects List", 0) : 0;
+    if (command != 0) {
+        shim_log("the Mac plugin list changed: choosing Refresh Effects List for the program");
+        PostMessageW(frame, WM_COMMAND, MAKEWPARAM(command, 0), 0);
+    } else {
+        shim_log("the Mac plugin list changed, but the program has no Refresh Effects List command");
     }
 }
 
@@ -320,6 +390,7 @@ static void push_menu(DWORD reply_to) {
 
     menu_len = 0;
     menu_items = 0;
+    frame_disabled = menu != NULL && !IsWindowEnabled(frame);
     if (!text_reserve(1)) {
         return;
     }
@@ -479,6 +550,7 @@ static void find_and_attach_frame(void) {
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
     }
     have_pushed = FALSE;
+    frame_attached_at = GetTickCount();
     prime_menu_bar();
     push_menu(0);
 }
@@ -502,7 +574,7 @@ static int seen_count;
 static COLORREF sample_window(HWND hwnd) {
     RECT rect;
     HDC dc;
-    COLORREF got[7], best = CLR_INVALID;
+    COLORREF got[32], best = CLR_INVALID;
     int n = 0, i, j, best_votes = 0;
 
     if (IsIconic(hwnd) || !GetClientRect(hwnd, &rect) || rect.right < 48 || rect.bottom < 24) {
@@ -512,8 +584,9 @@ static COLORREF sample_window(HWND hwnd) {
     if (dc == NULL) {
         return CLR_INVALID;
     }
-    for (i = 1; i <= 7; i++) {
-        COLORREF c = GetPixel(dc, rect.right * i / 8, 5);
+    /* Many points along one row: the pictures on a toolbar vary, its background does not. */
+    for (i = 0; i < (int)ARRAY_SIZE(got); i++) {
+        COLORREF c = GetPixel(dc, 4 + (rect.right - 8) * i / ((int)ARRAY_SIZE(got) - 1), 3);
         if (c != CLR_INVALID) {
             got[n++] = c;
         }
@@ -530,6 +603,10 @@ static COLORREF sample_window(HWND hwnd) {
             best_votes = votes;
             best = got[i];
         }
+    }
+    /* No clear background in that row: better no colour than a wrong one. */
+    if (best_votes * 3 < n) {
+        return CLR_INVALID;
     }
     return best;
 }
@@ -612,7 +689,9 @@ static void update_window_colours(void) {
 static void handle_event(const struct shim_wait_event *event, DWORD *resync_at) {
     switch (event->type) {
         case SHIM_EVENT_COMMAND:
-            if (frame != NULL && IsWindow(frame)) {
+            if (frame != NULL && IsWindow(frame) && !IsWindowEnabled(frame)) {
+                MessageBeep(MB_OK); /* a dialog is waiting for an answer first */
+            } else if (frame != NULL && IsWindow(frame)) {
                 /* Exactly what the window's own menu sends when an item is chosen. */
                 PostMessageW(frame, WM_COMMAND, MAKEWPARAM(event->a & 0xFFFF, 0), 0);
                 *resync_at = GetTickCount() + 300;
@@ -693,6 +772,9 @@ static DWORD WINAPI shim_thread(void *unused) {
         }
 
         now = GetTickCount();
+        if (frame != NULL && have_pushed && frame_disabled != !IsWindowEnabled(frame)) {
+            push_menu(0);
+        }
         if (resync_at != 0 && (LONG)(now - resync_at) >= 0) {
             resync_at = 0;
             prime_menu_bar();
@@ -705,6 +787,7 @@ static DWORD WINAPI shim_thread(void *unused) {
         }
         if (now - last_colours >= 500) {
             update_window_colours();
+            refresh_effects_once();
             last_colours = now;
         }
     }
@@ -733,6 +816,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         }
         hide_window_menu = !shim_env_is_set("AUDITIONM_KEEP_WINDOW_MENU");
         tint_title_bars = !shim_env_is_set("AUDITIONM_NO_TITLE_TINT");
+        refresh_effects = shim_env_is_set("AUDITIONM_REFRESH_EFFECTS");
 
         thread = CreateThread(NULL, 0, shim_thread, NULL, 0, NULL);
         if (thread != NULL) {

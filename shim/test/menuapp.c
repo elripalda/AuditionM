@@ -33,6 +33,7 @@
 #define ID_UNDO 301
 #define ID_COPY 302
 #define ID_LOOP 303
+#define ID_SETTINGS 401
 #define ID_ABOUT 901
 #define ID_PLUGIN_FIRST 1000
 #define TIMER_LAYOUT 1
@@ -101,12 +102,24 @@ static HMENU build_menu(int plugins) {
     }
     AppendMenuA(effects, MF_POPUP, (UINT_PTR)vst, "&VST");
     AppendMenuA(effects, MF_STRING, 950, "Rock && Roll Filter");
+    AppendMenuA(effects, MF_STRING, 951, "&Refresh Effects List");
 
     AppendMenuA(help, MF_STRING, ID_ABOUT, "&About Menu Test...");
 
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)file, "&File");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)edit, "&Edit");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)effects, "Effec&ts");
+    {
+        HMENU options = CreatePopupMenu();
+        AppendMenuA(options, MF_STRING, ID_SETTINGS, "&Settings...\tF4");
+        AppendMenuA(bar, MF_POPUP, (UINT_PTR)options, "&Options");
+    }
+    {
+        /* Audition has a Window menu of its own; so does the Mac. Only one must show. */
+        HMENU window = CreatePopupMenu();
+        AppendMenuA(window, MF_STRING, 501, "&Organizer Window\tAlt+9");
+        AppendMenuA(bar, MF_POPUP, (UINT_PTR)window, "&Window");
+    }
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)help, "&Help");
     return bar;
 }

@@ -73,6 +73,8 @@ SHIM_START="$RES/shim/auditionm-start.exe"
 
 PROGRESS_PID=""
 FORCE_IMPORT=0
+# Set when the set of Mac plugin stand-ins was rebuilt during this start.
+STANDINS_CHANGED=0
 
 # ----------------------------------------------------------------------------
 # Small helpers
@@ -646,6 +648,7 @@ This happens once per plugin. With several hundred it can take a few minutes."
     done <"$fresh"
 
     mv "$groups.new" "$groups"
+    STANDINS_CHANGED=1
     mv "$fresh" "$list"
     printf '%s\n' "$signature" >"$DATA_DIR/.bridge-signature"
     log "bridge: $count stand-in plugins in $VST_DIR (of $total effect plugins on this Mac; $skipped left out as mono or mono-to-stereo copies)"
@@ -968,9 +971,9 @@ prepare_shim() {
     # What the shim read from the program's menu bar, for problem reports.
     export AUDITIONM_MENU_DUMP="$(to_z "$LOG_DIR/menu.log")"
     export AUDITIONM_VERSION="$WRAPPER_VERSION"
-    # The app's own icon for the Dock, in place of the one inside the Windows program.
-    if [ -f "$RES/AppIcon.icns" ] && [ ! -f "$DATA_DIR/.program-icon" ]; then
-        export AUDITIONM_ICON="$RES/AppIcon.icns"
+    # The app's own icon in the Dock, in place of the one inside the Windows program.
+    if [ ! -f "$DATA_DIR/.program-icon" ]; then
+        export AUDITIONM_OWN_ICON=1
     fi
     # Which maker each Mac plugin belongs to, for sorting the plugin list by maker.
     if [ -s "$DATA_DIR/plugin-groups.txt" ] && [ ! -f "$DATA_DIR/.flat-plugin-list" ]; then
@@ -981,6 +984,14 @@ prepare_shim() {
     fi
     if [ -f "$DATA_DIR/.no-title-tint" ]; then
         export AUDITIONM_NO_TITLE_TINT=1
+    fi
+    # The stand-ins changed: have the shim choose Refresh Effects List once Audition is up.
+    if [ "$STANDINS_CHANGED" = "1" ]; then
+        export AUDITIONM_REFRESH_EFFECTS=1
+    fi
+    # Open and Insert with the Windows file window instead of the Mac's.
+    if [ -f "$DATA_DIR/.classic-open-window" ]; then
+        export AUDITIONM_CLASSIC_OPEN=1
     fi
     return 0
 }

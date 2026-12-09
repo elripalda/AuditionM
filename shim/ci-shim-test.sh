@@ -106,10 +106,29 @@ ui 'set frontmost to true' >/dev/null || true
 sleep 2
 BAR="$(ui 'get name of every menu bar item of menu bar 1')"
 echo "    $BAR"
-for name in File Edit Effects Help; do
+for name in File Edit Effects Options Window Help; do
     grep -q "$name" <<<"$BAR"
 done
 screencapture -x "$SHOTS/1-menu-bar.png" || true
+
+echo "==> One Window menu: the program's, with the Mac's Minimize and Zoom added"
+[ "$(grep -o 'Window' <<<"$BAR" | wc -l | tr -d ' ')" = "1" ]
+WINDOW_MENU="$(ui 'get name of every menu item of menu "Window" of menu bar item "Window" of menu bar 1')"
+echo "    Window menu: $WINDOW_MENU"
+grep -q 'Organizer Window' <<<"$WINDOW_MENU"
+grep -q 'Minimize' <<<"$WINDOW_MENU"
+
+echo "==> Mac habits: no second Exit in the first menu, Settings in the application menu"
+FIRST_MENU="$(ui 'get name of every menu item of menu "File" of menu bar item "File" of menu bar 1')"
+echo "    File menu: $FIRST_MENU"
+grep -q 'Recent Files' <<<"$FIRST_MENU"
+if grep -q 'Exit' <<<"$FIRST_MENU"; then
+    echo "error: the program's Exit is still shown beside the application menu's Quit"
+    exit 1
+fi
+ui 'click menu item "Settings…" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
+wait_for 'COMMAND id=401 source=0' "$T/app.log" 15
+echo "    Settings in the application menu sent the program its own Settings command"
 
 echo "==> Item states come from the program"
 STATE="$(ui 'get enabled of menu item "Undo" of menu "Edit" of menu bar item "Edit" of menu bar 1')"
@@ -202,10 +221,13 @@ WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 : >"$T/app.log"
 : >"$T/open-reply.txt"
 MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
-    AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" \
+    AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" AUDITIONM_REFRESH_EFFECTS=1 \
     "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run.log" 2>&1 &
 RUN_PID=$!
 wait_for '^LAYOUT' "$T/app.log" 60
+# Told that the plugin list changed, the shim chooses the program's refresh command by itself.
+wait_for 'COMMAND id=951 source=0' "$T/app.log" 20
+echo "    Refresh Effects List was chosen for the program after its plugin list changed"
 ui 'set frontmost to true' >/dev/null || true
 sleep 2
 VST='menu "VST" of menu item "VST" of menu "Effects" of menu bar item "Effects" of menu bar 1'
@@ -225,12 +247,23 @@ grep 'Open and Insert use' "$T/logs/shim.log" | tail -n 1 | sed 's/^/    /'
 mkdir -p "$T/sounds"
 printf 'RIFF' >"$T/sounds/one test.wav"
 printf 'RIFF' >"$T/sounds/two.wav"
-# The Mac half answers by itself after three seconds with the files named here.
+# The Mac half answers by itself after seven seconds with the files named here.
 printf '%s\n' "$T/sounds/one test.wav" >"$T/open-reply.txt"
 ui 'click menu item "Open..." of menu "File" of menu bar item "File" of menu bar 1' >/dev/null
-sleep 2
+sleep 3
 screencapture -x "$SHOTS/4-open-window.png" || true
+# As during any dialog, the program's menus must not work meanwhile.
+STATE="$(ui 'get enabled of menu item "New" of menu "File" of menu bar item "File" of menu bar 1')"
+echo "    New enabled while the file window is up: $STATE"
+[ "$STATE" = "false" ]
+sleep 1
+screencapture -x "$SHOTS/4b-open-window-later.png" || true
 wait_for '^OPEN ' "$T/app.log" 25
+grep 'before the test answers' "$T/run.log" | tail -n 1 | cut -c1-160 | sed 's/^/    /' || true
+sleep 1
+STATE="$(ui 'get enabled of menu item "New" of menu "File" of menu bar item "File" of menu bar 1')"
+echo "    New enabled again afterwards: $STATE"
+[ "$STATE" = "true" ]
 OPENED="$(grep '^OPEN ' "$T/app.log" | tail -n 1 | tr -d '\r')"
 echo "    $OPENED"
 grep -q 'sounds\\one test\.wav name_at=[0-9]* ext_at=[0-9]* type=1$' <<<"$OPENED"
@@ -249,6 +282,17 @@ echo "    $OPENED"
 grep -q 'sounds|one test\.wav|two\.wav name_at=' <<<"$OPENED"
 grep 'file window' "$T/run.log" | tail -n 4 | cut -c1-160 | sed 's/^/    /' || true
 sleep 1
+
+echo "==> More pictures: the Help menu, and the Dock icon in dark mode"
+ui 'click menu bar item "Help" of menu bar 1' >/dev/null || true
+sleep 1
+screencapture -x "$SHOTS/5-help-menu.png" || true
+perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' >/dev/null 2>&1 || true
+sleep 4
+screencapture -x "$SHOTS/6-dark-mode.png" || true
+perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' >/dev/null 2>&1 || true
+sleep 2
 
 ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
 wait_for '^EXIT' "$T/app.log" 15

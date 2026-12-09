@@ -156,25 +156,71 @@ echo "    starter  : $(file -b "$RES/shim/auditionm-start.exe")"
 nm -gU "$UNIXLIB/auditionm.so" | grep -c '__wine_unix_call' | sed 's/^/    entry tables exported: /'
 
 echo "==> Icon"
-# The icon is a finished 1024 px picture kept beside this script (the speaker
-# on a glass tile). make_icon.py draws a plain stand-in if that file is missing.
-if [ -f "$SRC/AppIcon-1024.png" ]; then
-    cp "$SRC/AppIcon-1024.png" "$WORK/icon-1024.png"
+# Two forms of the same icon, the speaker on a plain tile:
+#
+#  - mac/AppIcon.icon, the layered form macOS 26 understands. The system draws
+#    it itself, so it follows light and dark mode and the clear and tinted
+#    looks. It is compiled into Assets.car by Xcode's actool, which also
+#    writes a plain AppIcon.icns from it.
+#  - mac/AppIcon-1024.png, one finished picture (light look), for systems
+#    before macOS 26 and for when actool cannot compile the layered form.
+#
+# actool can report success without having made anything, so what counts is
+# whether Assets.car exists afterwards.
+ICON_OUT="$WORK/icon-out"
+mkdir -p "$ICON_OUT"
+DYNAMIC_ICON=0
+if [ -d "$SRC/AppIcon.icon" ] && xcrun --find actool >/dev/null 2>&1; then
+    echo "    Xcode    : $(xcodebuild -version 2>/dev/null | tr '\n' ' ')"
+    xcrun actool "$SRC/AppIcon.icon" --compile "$ICON_OUT" --app-icon AppIcon \
+        --platform macosx --target-device mac --minimum-deployment-target 11.0 \
+        --output-partial-info-plist "$ICON_OUT/partial.plist" \
+        --output-format human-readable-text --notices --warnings --errors 2>&1 | sed 's/^/    actool: /' || true
+    if [ -f "$ICON_OUT/Assets.car" ]; then
+        DYNAMIC_ICON=1
+        echo "    layered icon compiled: $(ls "$ICON_OUT" | tr '\n' ' ')"
+        # Which looks ended up in it (light, dark, tinted).
+        xcrun assetutil --info "$ICON_OUT/Assets.car" 2>/dev/null |
+            grep -E '"(Appearance|Name|RenditionName)"' | sort | uniq -c | sed 's/^/    /' | head -n 24 || true
+    else
+        echo "    warning: actool made no Assets.car; using the single-picture icon only"
+    fi
 else
-    python3 "$SRC/make_icon.py" "$WORK/icon-1024.png" || true
+    echo "    no layered icon source or no actool; using the single-picture icon only"
 fi
-if [ -f "$WORK/icon-1024.png" ]; then
-    ICONSET="$WORK/AppIcon.iconset"
-    mkdir -p "$ICONSET"
-    for size in 16 32 128 256 512; do
-        double=$((size * 2))
-        sips -z "$size" "$size" "$WORK/icon-1024.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-        sips -z "$double" "$double" "$WORK/icon-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-    done
-    iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
-    cp "$RES/AppIcon.icns" "$SESSION/Contents/Resources/AppIcon.icns"
+
+if [ -f "$ICON_OUT/AppIcon.icns" ]; then
+    cp "$ICON_OUT/AppIcon.icns" "$RES/AppIcon.icns"
 else
-    echo "warning: icon was not generated; the app will use the generic icon"
+    if [ -f "$SRC/AppIcon-1024.png" ]; then
+        cp "$SRC/AppIcon-1024.png" "$WORK/icon-1024.png"
+    else
+        python3 "$SRC/make_icon.py" "$WORK/icon-1024.png" || true
+    fi
+    if [ -f "$WORK/icon-1024.png" ]; then
+        ICONSET="$WORK/AppIcon.iconset"
+        mkdir -p "$ICONSET"
+        for size in 16 32 128 256 512; do
+            double=$((size * 2))
+            sips -z "$size" "$size" "$WORK/icon-1024.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+            sips -z "$double" "$double" "$WORK/icon-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+        done
+        iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
+    else
+        echo "warning: icon was not generated; the app will use the generic icon"
+    fi
+fi
+if [ -f "$RES/AppIcon.icns" ]; then
+    cp "$RES/AppIcon.icns" "$SESSION/Contents/Resources/AppIcon.icns"
+fi
+if [ "$DYNAMIC_ICON" = "1" ]; then
+    # The running Audition belongs to the session app, so both carry the icon.
+    cp "$ICON_OUT/Assets.car" "$RES/Assets.car"
+    cp "$ICON_OUT/Assets.car" "$SESSION/Contents/Resources/Assets.car"
+    for plist in "$APP/Contents/Info.plist" "$SESSION/Contents/Info.plist"; do
+        plutil -insert CFBundleIconName -string AppIcon "$plist"
+        plutil -lint "$plist" >/dev/null
+    done
 fi
 
 echo "==> Signing (ad hoc, for this Mac's own use; not notarized)"
