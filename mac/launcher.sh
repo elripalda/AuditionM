@@ -1186,6 +1186,10 @@ if ui_active; then
         esac
     done
     init_prefix || fatal "First-time setup did not finish."
+    # The copy is in place; what is left of the setup is the plugin step.
+    if [ "$SETUP_SHOWN" = "1" ]; then
+        ui_send phase plugins
+    fi
 else
     init_prefix || fatal "First-time setup did not finish."
 
@@ -1246,9 +1250,6 @@ Playback and editing will work. Recording will not. Audition 1.5 shuts itself do
 To record, connect and switch on your interface, then open Audition again."
 fi
 
-if [ "$SETUP_SHOWN" = "1" ] && ui_active; then
-    ui_send phase plugins
-fi
 apply_font_choice
 start_bridge
 

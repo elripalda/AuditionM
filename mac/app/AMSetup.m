@@ -106,7 +106,7 @@ static const CGFloat kCardPad = 32.0;
 - (NSString *)pathFromDrag:(id<NSDraggingInfo>)sender {
     NSPasteboard *board = [sender draggingPasteboard];
     NSArray *urls = [board readObjectsForClasses:@[[NSURL class]]
-                                         options:@{NSPasteboardURLReadingFileURLsOnly : @YES}];
+                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
     NSURL *url = urls.firstObject;
     if (url == nil || !url.isFileURL) {
         return nil;

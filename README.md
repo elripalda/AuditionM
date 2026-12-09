@@ -71,9 +71,11 @@ xattr -dr com.apple.quarantine "/Applications/AuditionM.app"
 
 ### 4. First launch
 
-Open the app. It sets itself up (a minute or two), asks for the microphone,
-then asks for `Audition15-Transfer.zip`. After the import, Audition starts.
-Later launches go straight to Audition.
+Open the app. A setup window asks for `Audition15-Transfer.zip`: drop it in and
+press Start. It then shows three steps (preparing the Mac, installing your
+copy, finding your Mac plugins), asks for the microphone on the way, and
+starts Audition. Later launches show a short splash and go straight to
+Audition.
 
 If Audition says "The product not installed properly", the transfer package
 was made without the Windows install record. Make it again with the current

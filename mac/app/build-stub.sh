@@ -11,7 +11,19 @@ ROOT="$(cd "$HERE/../.." && pwd -P)"
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/ui"
 
-cc -O2 -Wall -Wextra -ferror-limit=0 -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
+FLAGS=(-O2 -Wall -Wextra -ferror-limit=0 -fobjc-arc -mmacosx-version-min=11.0)
+
+# Check every file first, so one run shows everything that is wrong.
+failed=0
+for source in "$HERE"/*.m; do
+    cc -fsyntax-only "${FLAGS[@]}" -arch arm64 "$source" || failed=1
+done
+if [ "$failed" != "0" ]; then
+    echo "error: the native part did not compile" >&2
+    exit 1
+fi
+
+cc "${FLAGS[@]}" -arch arm64 -arch x86_64 \
     -framework Cocoa -framework QuartzCore -framework CoreGraphics \
     -framework AVFoundation -framework CoreAudio \
     -o "$APP/Contents/MacOS/Audition15" "$HERE"/*.m
