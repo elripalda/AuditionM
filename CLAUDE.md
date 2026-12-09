@@ -78,6 +78,44 @@ Learned from real use:
   `--describe` writes its answer to a saved copy of standard output.
 - Third-party Audio Units process audio correctly through the bridge.
 
+## Native windows (`mac/app/`)
+
+Everything the app shows before Audition's own window is drawn by the app's
+native part, in the look of the design boards: black waveform display, mint
+green `#4fe3a1`, dark glass cards, serif wordmark, level meter along the
+bottom edge. Views are placed by hand in flipped coordinates from the boards'
+measurements. The glass is drawn by the app (the backdrop out of focus under a
+tint), not a system material, so it looks the same on every macOS version.
+
+- The launcher stays in charge. It tells the native part what to show over two
+  named pipes in a private temporary folder (`AUDITIONM_UI_DIR`): `ui_send`
+  for one-way lines, `ui_request` for questions. `AMApp.m` lists every request;
+  `AMPipes.m` explains the pipes. Nothing stays open in the launcher between
+  requests, so nothing leaks into Wine or the plugin helper.
+- Without `AUDITIONM_UI_DIR` (command-line modes, `AUDITION15_NONINTERACTIVE`)
+  the launcher falls back to its osascript dialogs. The smoke and bridge tests
+  run that way and are unaffected.
+- First run in the native flow: setup window asks for the package (`setup`),
+  then `phase prepare`, `install`, `plugins`, then `launching` swaps to the
+  splash. A package that fails comes back with `setup-error`. The setup window
+  checks a chosen file at once through `launcher.sh --check-package`.
+- The microphone question is asked when the launcher sends `mic`, not before
+  the launcher starts, so first run opens with the setup window.
+- The splash closes when a normal window owned by another process named
+  AuditionM is on screen, or 90 seconds after `launching`. The native part then
+  hands the foreground to that process and gives up its Dock presence.
+- Pictures: `mac/assets/` holds the waveform and the serif wordmark as PNGs
+  (rendered from `docs/brand/wave.svg` and from EB Garamond with a headless
+  browser); the speaker is `docs/brand/speaker.png`.
+- Tests: `.github/workflows/ui.yml` compiles only the native part and takes a
+  picture of every window (`--ui-demo <mode>`), then runs the real launcher
+  functions against the real windows (`mac/app/ci-flow.sh`). Dispatch it with
+  `full=yes` for a real first start of the whole app on a stand-in package.
+  Test switches (`AUDITIONM_UI_TEST=1` and friends) are read only then.
+- Not done: installing straight from Adobe's installer (the form reveals a
+  serial field and says so), and passing a file opened in Finder to an
+  Audition that is already running (logged and skipped).
+
 ## On a user's Mac
 
 - Data: `~/Library/Application Support/Audition 1.5/` (`prefix/` is the Wine
