@@ -1517,6 +1517,7 @@ int main(int argc, char *argv[]) {
         awake = [[NSProcessInfo processInfo]
             beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
                               reason:@"Hosting audio plugins"];
+        (void)awake; /* kept for as long as the helper runs */
 
         const char *quiet = getenv("AUBRIDGE_NO_NOTICE");
         if (quiet && quiet[0] == '1') g_noticeWanted = NO;

@@ -70,9 +70,13 @@ void shim_log(const char *format, ...) {
     int used;
     DWORD written;
     HANDLE err;
+    SYSTEMTIME now;
     va_list args;
 
-    used = snprintf(line, sizeof(line), "auditionm-shim: ");
+    /* The time of day in front, so this log can be read beside the others. */
+    GetLocalTime(&now);
+    used = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u auditionm-shim: ", now.wHour, now.wMinute, now.wSecond,
+                    now.wMilliseconds);
     va_start(args, format);
     used += vsnprintf(line + used, sizeof(line) - (size_t)used - 2, format, args);
     va_end(args);
@@ -230,7 +234,14 @@ static void push_menu(DWORD reply_to) {
     bar_text.data[0] = 0;
     shim_menu_to_text(menu, &bar_text, frame_disabled, &stats);
     hash = hash_bytes(bar_text.data, bar_text.length);
-    if (!reply_to && have_pushed && hash == last_hash) {
+    if (have_pushed && hash == last_hash) {
+        if (reply_to) {
+            /* The Mac side waits for an answer before it shows the menu: tell it nothing changed. */
+            memset(&args, 0, sizeof(args));
+            args.reply_to = reply_to;
+            args.flags = SHIM_MENU_UNCHANGED;
+            shim_unix_call(SHIM_CALL_SET_MENU, &args);
+        }
         return;
     }
     if (hash != last_hash || !have_pushed) {
@@ -271,6 +282,51 @@ static void announce_popup(HMENU popup, UINT index) {
     }
     SendMessageTimeoutW(frame, WM_INITMENUPOPUP, (WPARAM)popup, MAKELPARAM(index, FALSE), SMTO_ABORTIFHUNG, 150,
                         &result);
+}
+
+/*
+ * The menus inside a menu, and those inside them. The Mac side does not wait
+ * for the program when one of these shows (moving through a long list of
+ * submenus has to stay quick), so they are announced here, when their menu of
+ * the menu bar opens. Very long ones are plugin lists; a program has nothing
+ * to bring up to date in those.
+ */
+static void announce_inside(HMENU popup, int depth, int *budget) {
+    int count = GetMenuItemCount(popup), i;
+
+    for (i = 0; i < count && depth < 4 && *budget > 0; i++) {
+        HMENU inside = GetSubMenu(popup, i);
+        if (inside == NULL || GetMenuItemCount(inside) > 80) {
+            continue;
+        }
+        (*budget)--;
+        announce_popup(inside, (UINT)i);
+        announce_inside(inside, depth + 1, budget);
+    }
+}
+
+/*
+ * A quick look at the shape of the menu bar: which menus it has and how many
+ * items each holds. Reading every item of every menu takes Windows a
+ * thousand calls or more with a long plugin list, so that is done only when
+ * this number changes, and otherwise every few seconds.
+ */
+static DWORD menu_shape(void) {
+    HMENU bar = (frame && IsWindow(frame)) ? GetMenu(frame) : NULL;
+    DWORD shape = (DWORD)(UINT_PTR)bar * 16777619u;
+    int count, i;
+
+    if (bar == NULL) {
+        return 0;
+    }
+    count = GetMenuItemCount(bar);
+    shape = (shape ^ (DWORD)count) * 16777619u;
+    for (i = 0; i < count && i < 32; i++) {
+        HMENU popup = GetSubMenu(bar, i);
+        shape = (shape ^ (DWORD)(UINT_PTR)popup) * 16777619u;
+        shape = (shape ^ (DWORD)(popup ? GetMenuItemCount(popup) : 0)) * 16777619u;
+    }
+    return shape ^ (IsWindowEnabled(frame) ? 0u : 0x80000000u);
 }
 
 /* The same for every menu of the menu bar, so their first showing is already right. */
@@ -555,11 +611,16 @@ static void handle_event(const struct shim_wait_event *event, DWORD *resync_at) 
             if (frame != NULL && IsWindow(frame)) {
                 HMENU bar = GetMenu(frame);
                 HMENU popup = (HMENU)(UINT_PTR)event->a;
-                if (bar != NULL && event->b < 4096 && GetSubMenu(bar, (int)event->b) == popup) {
+                BOOL of_the_bar = bar != NULL && event->b < 4096 && GetSubMenu(bar, (int)event->b) == popup;
+                if (of_the_bar) {
                     DWORD_PTR result;
                     SendMessageTimeoutW(frame, WM_INITMENU, (WPARAM)bar, 0, SMTO_ABORTIFHUNG, 150, &result);
                 }
                 announce_popup(popup, event->b);
+                if (of_the_bar && IsMenu(popup)) {
+                    int budget = 60;
+                    announce_inside(popup, 0, &budget);
+                }
             }
             push_menu(event->serial);
             break;
@@ -582,7 +643,7 @@ static void handle_event(const struct shim_wait_event *event, DWORD *resync_at) 
 }
 
 static DWORD WINAPI shim_thread(void *unused) {
-    DWORD last_check = 0, last_colours = 0, resync_at = 0;
+    DWORD last_check = 0, last_full = 0, last_shape = 0, last_colours = 0, resync_at = 0;
     BOOL on_wine;
 
     (void)unused;
@@ -634,10 +695,17 @@ static DWORD WINAPI shim_thread(void *unused) {
             resync_at = 0;
             prime_menu_bar();
             push_menu(0);
-            last_check = now;
+            last_check = last_full = now;
+            last_shape = menu_shape();
         } else if (now - last_check >= 1000) {
-            /* Catches a program swapping its whole menu bar, as Audition does between its views. */
-            push_menu(0);
+            /* Catches a program swapping its whole menu bar, as Audition does between its
+               views: at once when the bar's shape changed, else within a few seconds. */
+            DWORD shape = menu_shape();
+            if (shape != last_shape || !have_pushed || now - last_full >= 5000) {
+                push_menu(0);
+                last_full = now;
+                last_shape = shape;
+            }
             last_check = now;
         }
         if (now - last_colours >= 500) {

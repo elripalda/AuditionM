@@ -22,6 +22,7 @@
 #import <objc/runtime.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -30,6 +31,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include "../shim_protocol.h"
 
@@ -174,12 +176,19 @@ static BOOL isMine(NSMenuItem *item) {
 @property(nonatomic) uint32_t settingsCommand; /* the program's own Settings command, 0 if it has none */
 @property(nonatomic, strong) NSMenuItem *settingsItem;
 @property(nonatomic, strong) NSMenuItem *settingsSeparator;
+@property(nonatomic) BOOL hasOwnEntries;
 + (AMShim *)shared;
 - (void)start;
 - (void)applyPending;
 - (NSArray<AMNode *> *)parse:(NSString *)text;
 - (void)syncMenu:(NSMenu *)menu withNodes:(NSArray<AMNode *> *)nodes insertAt:(NSInteger)start;
 - (void)setColor:(uint32_t)rgb forWindow:(uint32_t)hwnd;
+@end
+
+/* The app's own entries in the application menu (further down). */
+@interface AMShim (Own)
+- (BOOL)addOwnEntriesTo:(NSMenu *)appMenu at:(NSInteger)index;
+- (BOOL)refreshOwnMenu:(NSMenu *)menu;
 @end
 
 @implementation AMShim
@@ -275,6 +284,22 @@ static BOOL isMine(NSMenuItem *item) {
 
 /* ---- plugins sorted by maker --------------------------------------------- */
 
+/* How a plugin's name is looked up: small letters, no spaces at the ends. */
+static NSString *plugin_key(NSString *name) {
+    return [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]].lowercaseString;
+}
+
+/* "Tube Preamp..." -> "Tube Preamp": the dots a program adds to a command that opens a window. */
+static NSString *without_dots(NSString *title) {
+    NSString *plain = title;
+    if ([plain hasSuffix:@"..."]) {
+        plain = [plain substringToIndex:plain.length - 3];
+    } else if ([plain hasSuffix:@"…"]) {
+        plain = [plain substringToIndex:plain.length - 1];
+    }
+    return [plain stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+}
+
 /* The launcher writes one line per Mac plugin it offers the program: name <TAB> maker. */
 - (void)loadPluginMakers {
     const char *path = getenv("AUDITIONM_PLUGIN_GROUPS");
@@ -291,8 +316,11 @@ static BOOL isMine(NSMenuItem *item) {
     NSMutableDictionary<NSString *, NSString *> *makers = [NSMutableDictionary dictionary];
     for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
         NSArray<NSString *> *fields = [line componentsSeparatedByString:@"\t"];
-        if (fields.count >= 2 && fields[0].length > 0 && fields[1].length > 0 && makers[fields[0]] == nil) {
-            makers[fields[0]] = fields[1];
+        if (fields.count >= 2 && fields[0].length > 0 && fields[1].length > 0) {
+            NSString *name = plugin_key(fields[0]);
+            if (name.length > 0 && makers[name] == nil) {
+                makers[name] = fields[1];
+            }
         }
     }
     self.pluginMakers = makers;
@@ -301,57 +329,129 @@ static BOOL isMine(NSMenuItem *item) {
 }
 
 /*
- * A program of 2004 lists every plugin in one long menu. Where a menu holds
- * many of the Mac's plugins, they are shown as one submenu per maker instead,
- * in the place of the first of them. Each item still sends its own command.
+ * Sorting plugins by maker.
+ *
+ * Audition lists its VST plugins by name, and files those whose names begin
+ * with the same word under a submenu named after that word: "UADx" > "Manley"
+ * > "Tube Preamp...". A plugin's full name is the titles on the way down put
+ * together again, without the dots. Where a menu holds many of the Mac's
+ * plugins by that reading, they are shown as one submenu per maker instead,
+ * each plugin under its full name, as other Mac audio programs do. Each item
+ * still sends its own command. What is not one of the Mac's plugins stays
+ * where it was, below the makers.
  */
-- (void)groupPluginsIn:(NSMutableArray<AMNode *> *)items under:(NSString *)title {
-    for (AMNode *node in [items copy]) {
-        if (node.children.count > 0) {
-            [self groupPluginsIn:node.children under:node.title];
+
+/* Every Mac plugin below `items`: its item, its full name and its maker. */
+- (void)pluginsBelow:(NSArray<AMNode *> *)items named:(NSString *)prefix depth:(int)depth into:(NSMutableArray<NSArray *> *)found {
+    for (AMNode *node in items) {
+        if (node.flags & SHIM_ITEM_SEPARATOR) {
+            continue;
+        }
+        if (node.flags & SHIM_ITEM_SUBMENU) {
+            if (depth < 6 && node.title.length > 0) {
+                NSString *name = prefix.length > 0 ? [NSString stringWithFormat:@"%@ %@", prefix, node.title] : node.title;
+                [self pluginsBelow:node.children named:name depth:depth + 1 into:found];
+            }
+            continue;
+        }
+        NSString *own = without_dots(node.title);
+        NSString *name = prefix.length > 0 ? [NSString stringWithFormat:@"%@ %@", prefix, own] : own;
+        NSString *maker = self.pluginMakers[plugin_key(name)];
+        if (maker != nil) {
+            [found addObject:@[node, name, maker]];
         }
     }
+}
+
+/* `items` without the given ones; a submenu left with nothing in it goes too, and so do separators left in a row. */
+- (NSMutableArray<AMNode *> *)items:(NSArray<AMNode *> *)items without:(NSSet<AMNode *> *)taken {
+    NSMutableArray<AMNode *> *kept = [NSMutableArray array];
+    for (AMNode *node in items) {
+        if ([taken containsObject:node]) {
+            continue;
+        }
+        if (node.flags & SHIM_ITEM_SUBMENU) {
+            NSUInteger before = node.children.count;
+            NSMutableArray<AMNode *> *inside = [self items:node.children without:taken];
+            if (before > 0 && inside.count == 0) {
+                continue;
+            }
+            node.children = inside;
+        }
+        if ((node.flags & SHIM_ITEM_SEPARATOR) && (kept.count == 0 || (kept.lastObject.flags & SHIM_ITEM_SEPARATOR))) {
+            continue;
+        }
+        [kept addObject:node];
+    }
+    while (kept.count > 0 && (kept.lastObject.flags & SHIM_ITEM_SEPARATOR)) {
+        [kept removeLastObject];
+    }
+    return kept;
+}
+
+- (void)groupPluginsIn:(NSMutableArray<AMNode *> *)items under:(NSString *)title {
     if (self.pluginMakers.count == 0) {
+        return;
+    }
+    NSMutableArray<NSArray *> *found = [NSMutableArray array];
+    [self pluginsBelow:items named:@"" depth:0 into:found];
+    if (found.count < GROUP_AT_LEAST) {
+        /* Not from here: names are counted from the menu that holds the plugins, so try each menu inside. */
+        for (AMNode *node in items) {
+            if (node.children.count > 0) {
+                [self groupPluginsIn:node.children under:node.title];
+            }
+        }
         return;
     }
 
     NSMutableDictionary<NSString *, NSMutableArray<AMNode *> *> *byMaker = [NSMutableDictionary dictionary];
-    NSMutableArray<AMNode *> *result = [NSMutableArray array];
-    NSUInteger found = 0, place = NSNotFound;
-
-    for (AMNode *node in items) {
-        BOOL plain = (node.flags & (SHIM_ITEM_SEPARATOR | SHIM_ITEM_SUBMENU)) == 0;
-        NSString *maker = plain ? self.pluginMakers[node.title] : nil;
-        if (maker == nil) {
-            [result addObject:node];
-            continue;
-        }
-        if (place == NSNotFound) {
-            place = result.count;
-        }
+    NSMutableSet<AMNode *> *taken = [NSMutableSet set];
+    for (NSArray *entry in found) {
+        AMNode *node = entry[0];
+        NSString *name = entry[1], *maker = entry[2];
+        AMNode *item = [[AMNode alloc] init];
+        item.flags = node.flags;
+        item.commandId = node.commandId;
+        item.submenu = 0;
+        /* Under its full name, with the dots if the program had put them. */
+        item.title = [without_dots(node.title) isEqualToString:node.title] ? name : [name stringByAppendingString:@"..."];
+        item.shortcut = node.shortcut ?: @"";
+        item.children = [NSMutableArray array];
         if (byMaker[maker] == nil) {
             byMaker[maker] = [NSMutableArray array];
         }
-        [byMaker[maker] addObject:node];
-        found++;
-    }
-    if (found < GROUP_AT_LEAST) {
-        return;
+        [byMaker[maker] addObject:item];
+        [taken addObject:node];
     }
 
-    NSArray<NSString *> *names = [byMaker.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-    NSUInteger at = place;
-    for (NSString *name in names) {
+    NSMutableArray<AMNode *> *rest = [self items:items without:taken];
+    NSMutableArray<AMNode *> *result = [NSMutableArray array];
+    NSArray<NSString *> *makers = [byMaker.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    for (NSString *maker in makers) {
         AMNode *group = [[AMNode alloc] init];
         group.flags = SHIM_ITEM_SUBMENU;
-        group.title = name;
+        group.title = maker;
         group.shortcut = @"";
-        group.children = byMaker[name];
-        [result insertObject:group atIndex:at++];
+        [byMaker[maker] sortUsingComparator:^NSComparisonResult(AMNode *a, AMNode *b) {
+          return [a.title localizedStandardCompare:b.title];
+        }];
+        group.children = byMaker[maker];
+        [result addObject:group];
+    }
+    if (rest.count > 0) {
+        AMNode *line = [[AMNode alloc] init];
+        line.flags = SHIM_ITEM_SEPARATOR;
+        line.title = @"";
+        line.shortcut = @"";
+        line.children = [NSMutableArray array];
+        [result addObject:line];
+        [result addObjectsFromArray:rest];
     }
     [items setArray:result];
 
-    NSString *summary = [NSString stringWithFormat:@"%@: %lu plugins sorted into %lu makers", title, (unsigned long)found, (unsigned long)names.count];
+    NSString *summary = [NSString stringWithFormat:@"%@: %lu plugins sorted into %lu makers, %lu other entries left as they were", title,
+                                                   (unsigned long)found.count, (unsigned long)makers.count, (unsigned long)rest.count];
     if (![summary isEqualToString:self.lastGrouping]) {
         self.lastGrouping = summary;
         mac_log(@"%@", summary);
@@ -680,10 +780,12 @@ static BOOL isMine(NSMenuItem *item) {
         self.settingsSeparator = [NSMenuItem separatorItem];
         [appMenu insertItem:self.settingsItem atIndex:2];
         [appMenu insertItem:self.settingsSeparator atIndex:3];
+        /* The app's own entries (Plugins, Options and the like) come after the program's Settings. */
+        self.hasOwnEntries = [self addOwnEntriesTo:appMenu at:3];
         objc_setAssociatedObject(appMenu, &kExtrasKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     self.settingsItem.hidden = (self.settingsCommand == 0);
-    self.settingsSeparator.hidden = (self.settingsCommand == 0);
+    self.settingsSeparator.hidden = (self.settingsCommand == 0 && !self.hasOwnEntries);
 }
 
 /* Shows the newest menu text, if there is one that is not showing yet. Main thread only. */
@@ -784,8 +886,22 @@ static BOOL isMine(NSMenuItem *item) {
     struct timespec deadline;
     uint32_t serial;
 
+    if ([self refreshOwnMenu:menu]) {
+        return; /* one of the app's own menus, not the program's */
+    }
+
     if (self.syncing || self.popupRequest != nil || handle == nil || handle.unsignedIntValue == 0) {
         return; /* a maker's submenu is ours, not the program's: its parent was brought up to date */
+    }
+    if (menu.supermenu != NSApp.mainMenu) {
+        /*
+         * A menu inside a menu. The program was told about everything inside
+         * when the menu of the menu bar opened, so nothing is waited for
+         * here: moving through a long list of submenus stays quick. The
+         * program is still told, and what it changes shows a moment later.
+         */
+        post_event(SHIM_EVENT_MENU_OPEN, handle.unsignedIntValue, index.unsignedIntValue, 0);
+        return;
     }
     pthread_mutex_lock(&menu_lock);
     serial = ++next_serial;
@@ -860,6 +976,205 @@ static BOOL isMine(NSMenuItem *item) {
                 [self.tints removeObjectForKey:handle];
             }
         }
+    }
+}
+
+@end
+
+/* ------------------------------------------------------------------------ */
+/* The app's own entries in the application menu                              */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * Plugins..., Options, Save a Problem Report and Show Log Files, in the
+ * AuditionM menu after the program's own Settings. The options are the
+ * switches the launcher reads at the next start: empty files in the data
+ * folder. Plugins and the report are the launcher's work; the app's native
+ * part, which started the launcher, is asked to run them.
+ */
+static char kSwitchFileKey;   /* on a menu item: the switch file it stands for */
+static char kSwitchSenseKey;  /* on a menu item: @YES when it is ticked while the file is absent */
+static NSMenu *own_options;
+static NSMenu *own_fonts;
+
+static NSString *folder_from(const char *variable) {
+    const char *value = getenv(variable);
+    if (value == NULL || value[0] == 0) {
+        return nil;
+    }
+    return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:value length:strlen(value)];
+}
+
+/* One line for the app's native part: run this launcher command. */
+static BOOL ask_native_part(NSString *command) {
+    NSString *folder = folder_from("AUDITIONM_UI_DIR");
+    if (folder == nil) {
+        return NO;
+    }
+    NSString *line = [NSString stringWithFormat:@"launcher\t%@\n", command];
+    const char *bytes = line.UTF8String;
+    int fd = open([folder stringByAppendingPathComponent:@"req"].fileSystemRepresentation, O_WRONLY | O_NONBLOCK);
+    if (fd < 0) {
+        return NO;
+    }
+    ssize_t written = write(fd, bytes, strlen(bytes));
+    close(fd);
+    return written > 0;
+}
+
+@implementation AMShim (Own)
+
+- (NSMenuItem *)switchTitled:(NSString *)title file:(NSString *)file tickedWhenAbsent:(BOOL)absent {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(flipSwitch:) keyEquivalent:@""];
+    item.target = self;
+    objc_setAssociatedObject(item, &kSwitchFileKey, file, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(item, &kSwitchSenseKey, @(absent), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return item;
+}
+
+- (NSMenuItem *)ownItemTitled:(NSString *)title action:(SEL)action {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    item.target = self;
+    return item;
+}
+
+- (BOOL)addOwnEntriesTo:(NSMenu *)appMenu at:(NSInteger)index {
+    if (folder_from("AUDITIONM_DATA_DIR") == nil) {
+        return NO; /* started without the launcher: nothing to manage */
+    }
+    BOOL native = folder_from("AUDITIONM_UI_DIR") != nil;
+
+    NSMenu *options = [[NSMenu alloc] initWithTitle:@"Options"];
+    options.autoenablesItems = NO;
+    options.delegate = self;
+    [options addItem:[self switchTitled:@"Sort Plugins by Maker" file:@".flat-plugin-list" tickedWhenAbsent:YES]];
+    [options addItem:[self switchTitled:@"List Mono Versions of Plugins Too" file:@".all-plugin-variants" tickedWhenAbsent:NO]];
+    [options addItem:[self switchTitled:@"Show “Applying…” While an Effect Is Worked In" file:@".no-plugin-notice" tickedWhenAbsent:YES]];
+    [options addItem:[NSMenuItem separatorItem]];
+    [options addItem:[self switchTitled:@"Mac Window for Opening Files" file:@".classic-open-window" tickedWhenAbsent:YES]];
+    [options addItem:[self switchTitled:@"Mac Right-Click Menus" file:@".classic-popup-menus" tickedWhenAbsent:YES]];
+    [options addItem:[self switchTitled:@"Title Bars in the Window’s Colour" file:@".no-title-tint" tickedWhenAbsent:YES]];
+    [options addItem:[self switchTitled:@"Keep Audition’s Menu Strip in Its Window as Well" file:@".keep-window-menu" tickedWhenAbsent:NO]];
+    [options addItem:[NSMenuItem separatorItem]];
+
+    NSMenu *fonts = [[NSMenu alloc] initWithTitle:@"Font"];
+    fonts.autoenablesItems = NO;
+    fonts.delegate = self;
+    for (NSArray<NSString *> *choice in @[@[@"Modern (Lucida Grande)", @"modern"], @[@"Classic (as in 2004)", @"classic"]]) {
+        NSMenuItem *item = [self ownItemTitled:choice[0] action:@selector(chooseFont:)];
+        item.representedObject = choice[1];
+        [fonts addItem:item];
+    }
+    NSMenuItem *fontItem = [[NSMenuItem alloc] initWithTitle:@"Font in Dialogs and Menus" action:NULL keyEquivalent:@""];
+    fontItem.submenu = fonts;
+    [options addItem:fontItem];
+    [options addItem:[self switchTitled:@"Detailed Audio Logging" file:@".detailed-logging" tickedWhenAbsent:NO]];
+    [options addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *note = [[NSMenuItem alloc] initWithTitle:@"Changes apply the next time AuditionM opens" action:NULL keyEquivalent:@""];
+    note.enabled = NO;
+    [options addItem:note];
+    own_options = options;
+    own_fonts = fonts;
+
+    NSMutableArray<NSMenuItem *> *entries = [NSMutableArray array];
+    if (native) {
+        [entries addObject:[self ownItemTitled:@"Plugins…" action:@selector(managePlugins:)]];
+    }
+    NSMenuItem *optionsItem = [[NSMenuItem alloc] initWithTitle:@"Options" action:NULL keyEquivalent:@""];
+    optionsItem.submenu = options;
+    [entries addObject:optionsItem];
+    if (native) {
+        [entries addObject:[self ownItemTitled:@"Save a Problem Report…" action:@selector(saveReport:)]];
+    }
+    if (folder_from("AUDITIONM_LOG_DIR") != nil) {
+        [entries addObject:[self ownItemTitled:@"Show Log Files" action:@selector(showLogs:)]];
+    }
+    for (NSMenuItem *entry in entries) {
+        [appMenu insertItem:entry atIndex:MIN(index, appMenu.numberOfItems)];
+        index++;
+    }
+    [self refreshOwnMenu:options];
+    return YES;
+}
+
+/* Ticks follow the files. Returns NO for a menu that is not one of these. */
+- (BOOL)refreshOwnMenu:(NSMenu *)menu {
+    if (menu == nil || (menu != own_options && menu != own_fonts)) {
+        return NO;
+    }
+    NSString *folder = folder_from("AUDITIONM_DATA_DIR");
+    NSFileManager *files = [NSFileManager defaultManager];
+    for (NSMenuItem *item in own_options.itemArray) {
+        NSString *file = objc_getAssociatedObject(item, &kSwitchFileKey);
+        if (file == nil) {
+            continue;
+        }
+        BOOL present = [files fileExistsAtPath:[folder stringByAppendingPathComponent:file]];
+        BOOL absentMeansOn = [objc_getAssociatedObject(item, &kSwitchSenseKey) boolValue];
+        item.state = (present != absentMeansOn) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    NSString *font = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:@".font-choice"]
+                                               encoding:NSUTF8StringEncoding
+                                                  error:NULL];
+    font = [font stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    BOOL classic = [font isEqualToString:@"classic"];
+    for (NSMenuItem *item in own_fonts.itemArray) {
+        BOOL isClassic = [item.representedObject isEqual:@"classic"];
+        item.state = (isClassic == classic) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return YES;
+}
+
+- (void)flipSwitch:(NSMenuItem *)sender {
+    NSString *file = objc_getAssociatedObject(sender, &kSwitchFileKey);
+    NSString *folder = folder_from("AUDITIONM_DATA_DIR");
+    if (file == nil || folder == nil) {
+        return;
+    }
+    NSString *path = [folder stringByAppendingPathComponent:file];
+    NSFileManager *files = [NSFileManager defaultManager];
+    if ([files fileExistsAtPath:path]) {
+        [files removeItemAtPath:path error:NULL];
+    } else {
+        [files createFileAtPath:path contents:[NSData data] attributes:nil];
+    }
+    mac_log(@"option %@ is now %@", file, [files fileExistsAtPath:path] ? @"set" : @"not set");
+    [self refreshOwnMenu:own_options];
+}
+
+- (void)chooseFont:(NSMenuItem *)sender {
+    NSString *folder = folder_from("AUDITIONM_DATA_DIR");
+    NSString *choice = sender.representedObject;
+    if (folder == nil || choice == nil) {
+        return;
+    }
+    [[choice stringByAppendingString:@"\n"] writeToFile:[folder stringByAppendingPathComponent:@".font-choice"]
+                                             atomically:YES
+                                               encoding:NSUTF8StringEncoding
+                                                  error:NULL];
+    mac_log(@"font choice is now %@", choice);
+    [self refreshOwnMenu:own_fonts];
+}
+
+- (void)managePlugins:(id)sender {
+    (void)sender;
+    if (!ask_native_part(@"--plugins")) {
+        NSBeep();
+    }
+}
+
+- (void)saveReport:(id)sender {
+    (void)sender;
+    if (!ask_native_part(@"--report")) {
+        NSBeep();
+    }
+}
+
+- (void)showLogs:(id)sender {
+    (void)sender;
+    NSString *folder = folder_from("AUDITIONM_LOG_DIR");
+    if (folder != nil) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:folder isDirectory:YES]];
     }
 }
 
@@ -1292,6 +1607,16 @@ static NTSTATUS shim_set_menu(void *args) {
     const char *text = (const char *)(uintptr_t)menu->text;
     char *copy = NULL;
 
+    if (menu->flags & SHIM_MENU_UNCHANGED) {
+        /* The menus are as they were: only let whoever waits for this answer go on. */
+        pthread_mutex_lock(&menu_lock);
+        if (menu->reply_to != 0 && (int32_t)(menu->reply_to - answered_serial) > 0) {
+            answered_serial = menu->reply_to;
+        }
+        pthread_cond_broadcast(&menu_cond);
+        pthread_mutex_unlock(&menu_lock);
+        return STATUS_SUCCESS;
+    }
     if (menu->length > 0) {
         if (text == NULL || (copy = malloc(menu->length)) == NULL) {
             return STATUS_INVALID_PARAMETER;

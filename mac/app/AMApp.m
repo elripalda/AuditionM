@@ -20,6 +20,10 @@
  *   makers  total  file             answer: the chosen lines, or cancelled
  *   maintenance  item...            answer: the chosen item, or cancel
  *   mic                             answer: "<permission> <present|none>"
+ *
+ * And one line that comes from the part of this app inside Audition, for its
+ * entries in the AuditionM menu:
+ *   launcher  --plugins|--report    run that launcher command beside the running Audition
  */
 #import "AM.h"
 
@@ -77,6 +81,7 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
     BOOL _launched;
     BOOL _afterExit;
     BOOL _quitting;
+    BOOL _sideCommand;
     BOOL _testMode;
     BOOL _testPackageUsed;
 }
@@ -378,7 +383,34 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
                        }];
     } else if ([verb isEqualToString:@"mic"]) {
         [self answerMicrophone];
+    } else if ([verb isEqualToString:@"launcher"]) {
+        [self runSideCommand:first];
     }
+}
+
+/*
+ * The part of this app that runs inside Audition asks for one of the
+ * launcher's commands, for its entries in the AuditionM menu. Only the ones
+ * named here, and one at a time. The launcher shows what it needs through the
+ * same pipes as always.
+ */
+- (void)runSideCommand:(NSString *)command {
+    if (_sideCommand || !([command isEqualToString:@"--plugins"] || [command isEqualToString:@"--report"])) {
+        return;
+    }
+    _sideCommand = YES;
+    NSString *launcher = _launcher;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      pid_t pid = AMSpawnLauncher(launcher, @[command], NO);
+      if (pid > 0) {
+          AMWaitFor(pid);
+      }
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self->_sideCommand = NO;
+        /* Whatever it showed is gone; Audition has the screen again. */
+        [self bringSessionForward];
+      });
+    });
 }
 
 - (void)answerMicrophone {

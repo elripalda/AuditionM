@@ -22,6 +22,11 @@
  * A request file holds Windows paths, one per line, in UTF-8. Its name ends
  * in .txt; the writer makes it under another name and renames it, so a
  * half-written request is never read.
+ *
+ * A line that starts with "!" is not a file but something to do:
+ * "!refresh-effects" has the program look at its plugin folders again (its
+ * own Refresh Effects List command), after the list of Mac plugins was changed
+ * from the AuditionM menu while the program runs.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -56,6 +61,7 @@ static int waiting_count;
 static WCHAR *flying; /* the file whose Open command has been chosen */
 static DWORD flying_since;
 static DWORD last_scan, last_handed;
+static BOOL want_refresh; /* "!refresh-effects" was asked for */
 
 static void release(WCHAR *path) {
     HeapFree(GetProcessHeap(), 0, path);
@@ -114,6 +120,13 @@ static int read_request(const WCHAR *file) {
         if (end != NULL) {
             *end = 0;
         }
+        if (*line == '!') {
+            if (strcmp(line, "!refresh-effects") == 0) {
+                want_refresh = TRUE;
+            }
+            line = end != NULL ? end + 1 : NULL;
+            continue;
+        }
         wide_count = *line ? MultiByteToWideChar(CP_UTF8, 0, line, -1, NULL, 0) : 0;
         if (wide_count > 1) {
             WCHAR *path = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)wide_count * sizeof(WCHAR));
@@ -168,7 +181,10 @@ static void scan(void) {
             shim_log("a request to open files had waited too long and was not acted on");
         } else {
             /* How many, never which: names stay out of the log. */
-            shim_log("a request from outside: %d file(s) to open", read_request(full));
+            int files = read_request(full);
+            if (files > 0) {
+                shim_log("a request from outside: %d file(s) to open", files);
+            }
         }
         DeleteFileW(full);
     } while (FindNextFileW(search, &found));
@@ -325,16 +341,28 @@ void arrivals_tick(HWND main_window, DWORD attached_at) {
         }
         return;
     }
-    if (waiting_count == 0) {
-        if (now - last_scan < SCAN_EVERY_MS) {
-            return;
-        }
+    if (waiting_count == 0 && now - last_scan >= SCAN_EVERY_MS) {
         last_scan = now;
         scan();
-        if (waiting_count == 0) {
-            return;
-        }
         now = GetTickCount(); /* reading took time; what was just read must not look older than now */
+    }
+    if (want_refresh) {
+        /* One thing at a time: this first, files after it. */
+        if (ready_for_a_file(main_window, attached_at, now)) {
+            UINT command = shim_command_titled(GetMenu(main_window), L"Refresh Effects List");
+            want_refresh = FALSE;
+            last_handed = GetTickCount();
+            if (command != 0) {
+                PostMessageW(main_window, WM_COMMAND, MAKEWPARAM(command, 0), 0);
+                shim_log("the Mac plugin list was changed from the menu: choosing Refresh Effects List for the program");
+            } else {
+                shim_log("the Mac plugin list was changed from the menu, but the program has no Refresh Effects List command");
+            }
+        }
+        return;
+    }
+    if (waiting_count == 0) {
+        return;
     }
     if (!ready_for_a_file(main_window, attached_at, now)) {
         /* Compared as a signed span: a time taken a moment after `now` is zero waiting, not forever. */

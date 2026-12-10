@@ -55,8 +55,10 @@ struct shim_set_menu {
     uint32_t text;     /* address of the text */
     uint32_t length;   /* in bytes */
     uint32_t reply_to; /* serial of the SHIM_EVENT_MENU_OPEN this answers, or 0 */
-    uint32_t reserved;
+    uint32_t flags;    /* SHIM_MENU_* */
 };
+
+#define SHIM_MENU_UNCHANGED 0x1 /* the menus are as last sent: no text, only reply_to counts */
 
 #define SHIM_ITEM_SEPARATOR 0x01
 #define SHIM_ITEM_DISABLED 0x02

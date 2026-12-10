@@ -140,6 +140,18 @@ ui 'click menu item "Settings…" of menu 1 of menu bar item 2 of menu bar 1' >/
 wait_for 'COMMAND id=401 source=0' "$T/app.log" 15
 echo "    Settings in the application menu sent the program its own Settings command"
 
+echo "==> The app's own Options in the AuditionM menu"
+# A tick here is an empty file in the data folder, which the launcher reads at the next start.
+OPTIONS='menu "Options" of menu item "Options" of menu 1 of menu bar item 2 of menu bar 1'
+echo "    $(ui "get name of every menu item of $OPTIONS" | cut -c1-200)"
+ui "click menu item \"Mac Right-Click Menus\" of $OPTIONS" >/dev/null
+sleep 1
+test -f "$T/data/.classic-popup-menus"
+ui "click menu item \"Mac Right-Click Menus\" of $OPTIONS" >/dev/null
+sleep 1
+test ! -e "$T/data/.classic-popup-menus"
+echo "    switching an option off and on again made and removed its file"
+
 echo "==> Item states come from the program"
 STATE="$(ui 'get enabled of menu item "Undo" of menu "Edit" of menu bar item "Edit" of menu bar 1')"
 echo "    Undo enabled before New: $STATE"
@@ -224,8 +236,12 @@ echo "--- Mac half ---"
 grep 'auditionm-shim(mac)' "$T/run.log" | grep -v 'menu bar shows' | tail -n 12 | cut -c1-200 | sed 's/^/    /' || true
 
 echo "==> A long plugin list sorted by maker"
-# What the launcher writes for real plugins: name <TAB> maker.
-awk 'BEGIN { for (i = 1; i <= 1200; i++) printf "Plugin %04d\t%s\n", i, (i <= 600 ? "Alpha Audio" : "Beta Sound") }' \
+# What the launcher writes for real plugins: name <TAB> maker. The stand-in
+# lists them the way Audition does: dots after each name, and names that start
+# with the same word under a submenu named after that word.
+awk 'BEGIN { for (i = 1; i <= 1200; i++) {
+        name = (i <= 500) ? sprintf("Tone %04d", i) : (i <= 800) ? sprintf("Wide Mix %04d", i) : sprintf("Single%04d", i)
+        printf "%s\t%s\n", name, (i <= 600 ? "Alpha Audio" : "Beta Sound") } }' \
     >"$T/data/plugin-groups.txt"
 WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 : >"$T/app.log"
@@ -236,7 +252,7 @@ WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 SPACED="$T/Program Files (x86)/Stand In 1.5"
 mkdir -p "$SPACED"
 cp "$T/menuapp.exe" "$SPACED/menuapp.exe"
-MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=300 MENUAPP_PLUGINS=1200 \
+MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=300 MENUAPP_PLUGINS=1200 MENUAPP_AUDITION_STYLE=1 \
     AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" AUDITIONM_TEST_POPUP_REPLY_FILE="$T/popup-reply.txt" \
     AUDITIONM_REFRESH_EFFECTS=1 \
     "$LAUNCH" --shim-run "$(to_z "$SPACED/menuapp.exe")" "$(to_z "$T/a file to open.wav")" >"$T/run.log" 2>&1 &
@@ -253,13 +269,24 @@ sleep 2
 VST='menu "VST" of menu item "VST" of menu "Effects" of menu bar item "Effects" of menu bar 1'
 MAKERS="$(ui "get name of every menu item of $VST")"
 echo "    Effects > VST now holds: $MAKERS"
-[ "$MAKERS" = "Alpha Audio, Beta Sound" ]
+# The two makers, then a line, then the one entry that is not a Mac plugin.
+[ "$MAKERS" = "Alpha Audio, Beta Sound, missing value, Other Plugin..." ]
 COUNT="$(ui "get count of menu items of menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST")"
 echo "    plugins under Beta Sound: $COUNT"
 [ "$COUNT" = "600" ]
-ui "click menu item \"Plugin 0700\" of menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST" >/dev/null
+# A plugin is listed under its full name, put together again from Audition's submenus.
+FIRST="$(ui "get name of menu item 1 of menu \"Alpha Audio\" of menu item \"Alpha Audio\" of $VST")"
+echo "    first under Alpha Audio: $FIRST"
+[ "$FIRST" = "Tone 0001..." ]
+# "Wide" > "Mix" held plugins of both makers; each went to its own.
+ui "click menu item \"Wide Mix 0700...\" of menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST" >/dev/null
 wait_for 'COMMAND id=1699 source=0' "$T/app.log" 15
-echo "    choosing Plugin 0700 under its maker sent the program its own command"
+echo "    choosing Wide Mix 0700 under its maker sent the program its own command"
+ui "click menu item \"Wide Mix 0600...\" of menu \"Alpha Audio\" of menu item \"Alpha Audio\" of $VST" >/dev/null
+wait_for 'COMMAND id=1599 source=0' "$T/app.log" 15
+ui "click menu item \"Other Plugin...\" of $VST" >/dev/null
+wait_for 'COMMAND id=990 source=0' "$T/app.log" 15
+echo "    so did one from the same submenu under the other maker, and the entry that is no Mac plugin"
 grep 'sorted into' "$T/run.log" | tail -n 1 | cut -c1-160 | sed 's/^/    /' || true
 
 echo "==> Right-click menus are Mac menus"

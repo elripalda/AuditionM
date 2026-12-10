@@ -688,9 +688,24 @@ generate_standins() {
     local mode="${1:-auto}" list="$DATA_DIR/au-list.txt" fresh="$DATA_DIR/au-list.new" cache="$DATA_DIR/au-cache"
     local groups="$DATA_DIR/plugin-groups.txt"
     local type subtype manufacturer name info base target shown maker n=0 count=0 total wanted=0 looked=0 skipped=0
-    local signature pids=""
+    local signature quick pids=""
 
     forget_old_maker_choice
+
+    # Asking macOS for every plugin takes a second or two on a Mac with a
+    # thousand of them, at every start. Whether anything changed can be told
+    # much faster from the names and dates in the plugin folders. Plugins that
+    # live elsewhere (inside an app) are caught by the full look, which still
+    # happens once a day.
+    quick="$WRAPPER_VERSION $(/bin/ls -lT "/Library/Audio/Plug-Ins/Components" "$HOME/Library/Audio/Plug-Ins/Components" 2>/dev/null | cksum)"
+    [ -f "$MAKERS_FILE" ] && quick="$quick $(cksum <"$MAKERS_FILE")"
+    [ -f "$DATA_DIR/.all-plugin-variants" ] && quick="$quick all-variants"
+    if [ "$mode" = "auto" ] && [ -d "$VST_DIR" ] && [ "$(cat "$DATA_DIR/.bridge-quick" 2>/dev/null)" = "$quick" ] &&
+        [ -n "$(find "$DATA_DIR/.bridge-quick" -mmin -1440 2>/dev/null)" ]; then
+        find "$VST_DIR" -name '*.dll' | wc -l | tr -d ' '
+        return 0
+    fi
+
     if ! "$BRIDGE_HOST" --list >"$fresh" 2>>"$LOG_DIR/bridge.log"; then
         log "bridge: could not list the Mac's plugins"
         rm -f "$fresh"
@@ -703,6 +718,7 @@ generate_standins() {
     [ -f "$DATA_DIR/.all-plugin-variants" ] && signature="$signature all-variants"
     if [ "$mode" = "auto" ] && [ -d "$VST_DIR" ] && [ "$(cat "$DATA_DIR/.bridge-signature" 2>/dev/null)" = "$signature" ]; then
         rm -f "$fresh"
+        printf '%s\n' "$quick" >"$DATA_DIR/.bridge-quick"
         find "$VST_DIR" -name '*.dll' | wc -l | tr -d ' '
         return 0
     fi
@@ -787,6 +803,7 @@ This happens once per plugin. With several hundred it can take a few minutes."
     STANDINS_CHANGED=1
     mv "$fresh" "$list"
     printf '%s\n' "$signature" >"$DATA_DIR/.bridge-signature"
+    printf '%s\n' "$quick" >"$DATA_DIR/.bridge-quick"
     log "bridge: $count stand-in plugins in $VST_DIR (of $total effect plugins on this Mac; $skipped left out as mono or mono-to-stereo copies)"
     printf '%s\n' "$count"
 }
@@ -813,9 +830,12 @@ start_bridge() {
         log "bridge: not part of this build, or Audition is not imported yet"
         return 0
     fi
+    local began
     start_log bridge
     start_log bridge-audition
+    began="$(date +%s)"
     generate_standins auto >/dev/null || progress_stop
+    log "bridge: plugin list looked at in $(($(date +%s) - began)) s"
     register_vst_folder
     export AUBRIDGE_PORT="$BRIDGE_PORT"
     # What the stand-ins inside Audition did and how long it took, to read
@@ -1263,7 +1283,41 @@ prepare_shim() {
     mkdir -p "$OPEN_REQUESTS"
     find "$OPEN_REQUESTS" -type f -mmin +2 -delete 2>/dev/null
     export AUDITIONM_OPEN_REQUESTS="$(to_z "$OPEN_REQUESTS")"
+    # For the app's own entries in the AuditionM menu (Options, Show Log Files).
+    export AUDITIONM_DATA_DIR="$DATA_DIR"
+    export AUDITIONM_LOG_DIR="$LOG_DIR"
     return 0
+}
+
+# Has the running Audition look at its plugin folders again (its own Effects >
+# Refresh Effects List), through the same folder files from Finder go through.
+request_refresh() {
+    local request
+    mkdir -p "$OPEN_REQUESTS" || return 1
+    request="$OPEN_REQUESTS/$$-$(date +%s)-$RANDOM"
+    printf '!refresh-effects\n' >"$request.tmp" && mv "$request.tmp" "$request.txt"
+}
+
+# "Plugins..." in the AuditionM menu, while Audition runs: choose which makers'
+# plugins are listed, rebuild the stand-ins, and have Audition take the new
+# list at once.
+manage_plugins() {
+    local count
+    if ! bridge_available; then
+        alert "Mac plugins are not set up yet. Open AuditionM once with your copy of Audition first."
+        return 1
+    fi
+    if ! "$BRIDGE_HOST" --list >"$DATA_DIR/au-list.pick" 2>>"$LOG_DIR/bridge.log"; then
+        alert "The Mac's plugins could not be listed."
+        return 1
+    fi
+    if choose_makers "$DATA_DIR/au-list.pick"; then
+        count="$(generate_standins relist)"
+        progress_stop
+        request_refresh
+        log "bridge: plugin makers changed from the menu; $count plugins listed now"
+    fi
+    rm -f "$DATA_DIR/au-list.pick"
 }
 
 # Leaves a request for the running Audition to open these files. One Windows
@@ -1411,6 +1465,11 @@ while [ $# -gt 0 ]; do
             }
             name_session
             exec "$WINE_MAIN" "$SHIM_START" "$@"
+            ;;
+        --plugins)
+            # "Plugins..." in the AuditionM menu, chosen while Audition runs.
+            manage_plugins
+            exit $?
             ;;
         --open)
             # Hand files to the Audition that is already running, as the app

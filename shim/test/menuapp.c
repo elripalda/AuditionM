@@ -17,6 +17,10 @@
  *                     taskbar button, for tests that need a shown window
  *   MENUAPP_LOAD_SHIM path of auditionm.dll to load directly, instead of
  *                     being started through auditionm-start.exe
+ *   MENUAPP_AUDITION_STYLE 1 = the plugin list is laid out the way Audition
+ *                     does it: names end in dots, and plugins whose names
+ *                     start with the same word sit in a submenu named after
+ *                     that word ("Tone" > "0001...", "Wide" > "Mix" > "0501...")
  *   MENUAPP_OWNER_DRAWN 1 = one menu command is painted by the program, as
  *                     some programs do; its window must then keep its menu
  *
@@ -112,9 +116,28 @@ static HMENU build_menu(int plugins) {
         AppendMenuA(edit, MF_OWNERDRAW, 350, (LPCSTR)(UINT_PTR)1);
     }
 
-    for (i = 0; i < plugins; i++) {
-        snprintf(name, sizeof(name), "Plugin %04d", i + 1);
-        AppendMenuA(vst, MF_STRING, (UINT_PTR)(ID_PLUGIN_FIRST + i), name);
+    if (env_number("MENUAPP_AUDITION_STYLE", 0)) {
+        /* "Tone 0001".."Tone 0500", "Wide Mix 0501".."Wide Mix 0800", "Single0801".. , as Audition would list them. */
+        HMENU tone = CreatePopupMenu(), wide = CreatePopupMenu(), mix = CreatePopupMenu();
+        AppendMenuA(vst, MF_POPUP, (UINT_PTR)tone, "Tone");
+        AppendMenuA(wide, MF_POPUP, (UINT_PTR)mix, "Mix");
+        AppendMenuA(vst, MF_POPUP, (UINT_PTR)wide, "Wide");
+        for (i = 0; i < plugins; i++) {
+            if (i < 500 || i < 800) {
+                snprintf(name, sizeof(name), "%04d...", i + 1);
+                AppendMenuA(i < 500 ? tone : mix, MF_STRING, (UINT_PTR)(ID_PLUGIN_FIRST + i), name);
+            } else {
+                snprintf(name, sizeof(name), "Single%04d...", i + 1);
+                AppendMenuA(vst, MF_STRING, (UINT_PTR)(ID_PLUGIN_FIRST + i), name);
+            }
+        }
+        /* And one that is not among the Mac's plugins. */
+        AppendMenuA(vst, MF_STRING, 990, "Other Plugin...");
+    } else {
+        for (i = 0; i < plugins; i++) {
+            snprintf(name, sizeof(name), "Plugin %04d", i + 1);
+            AppendMenuA(vst, MF_STRING, (UINT_PTR)(ID_PLUGIN_FIRST + i), name);
+        }
     }
     AppendMenuA(effects, MF_POPUP, (UINT_PTR)vst, "&VST");
     AppendMenuA(effects, MF_STRING, 950, "Rock && Roll Filter");
