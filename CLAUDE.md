@@ -256,9 +256,11 @@ What keeps a plugin from taking Audition down with it:
   priority.
 - After OK or Cancel the host's effect dialog stays hidden (shown, it sat
   there blank while Audition worked on the sound); a small "Applying ..."
-  notice from the helper shows instead when sound goes through clearly faster
-  than it would play. If the dialog still exists once the host is idle, it is
-  shown again.
+  notice from the helper shows instead, for the run of sound that follows an
+  OK within half a minute and goes through clearly faster than it would play
+  (`AUBR_NOTE`; so not during playback, a preview, or Audition's background
+  mixing of many tracks). If the dialog still exists once the host is idle,
+  it is shown again.
 
 Logs, both with the time of day: `bridge.log` (helper: `opened ... in N ms`,
 `audio: N blocks of F frames ... inside the plugin`, `slow:`, `stuck:`) and
@@ -442,7 +444,8 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
   moment it is pushed. Nothing is public yet by the owner's choice: the first
   public release is to be a deliberate one, published by the owner or on
   their word. Earlier public test releases and their tags were removed.
-  The first draft for the owner to try is `v1.0.0-rc1`, built from `ac54ed1`.
+  Drafts for the owner so far: `v1.0.0-rc1` (from `ac54ed1`, tried with
+  Audition), then `v1.0.0-rc2` after the owner's first report.
 - GitHub allows 5000 API requests an hour per account, and other tools using
   the same account draw on it too. Watch builds sparingly: one request a
   minute, never `gh run watch`. When a call is refused, wait for the reset.

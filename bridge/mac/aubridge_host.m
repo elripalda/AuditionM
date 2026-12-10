@@ -229,9 +229,10 @@ static void *watch_main_thread(void *unused) {
 /*
  * Applying an effect to a stretch of sound takes as long as the plugin needs,
  * and Audition cannot draw anything meanwhile. This says what is going on.
- * It shows only when sound is going through clearly faster than it would
- * play, so never during playback or a preview. Main thread only, except the
- * two atomics.
+ * It shows only after OK was pressed on a plugin's window, and only when
+ * sound then goes through clearly faster than it would play: never during
+ * playback, a preview, or the mixing Audition does in the background with
+ * many tracks. Main thread only, except the atomics.
  */
 static BOOL g_noticeWanted = YES;
 static NSPanel *g_notice;
@@ -239,6 +240,7 @@ static NSTextField *g_noticeText;
 static NSTimer *g_noticeTimer;
 static _Atomic(uint64_t) g_noticeLastBlock;
 static _Atomic(int) g_noticeUp;
+static _Atomic(uint64_t) g_noticeUntil; /* until when a run of sound may bring the notice up (set by AUBR_NOTE) */
 
 static void notice_hide(void) {
     atomic_store(&g_noticeUp, 0);
@@ -303,8 +305,8 @@ static void notice_after_block(Conn *c, uint64_t now) {
     double wall = (double)(now - c->runStartNs) / 1e9;
     double sound = (double)c->runFrames / c->sampleRate;
     if (!c->runNoticed) {
-        /* Clearly faster than it would play, and already taking a while. */
-        if (wall < 0.6 || sound < wall * 2.0) return;
+        /* OK was pressed a moment ago; clearly faster than it would play; and already taking a while. */
+        if (now > atomic_load(&g_noticeUntil) || wall < 0.6 || sound < wall * 2.0) return;
         c->runNoticed = YES;
         c->runNoticeNs = 0;
     }
@@ -953,6 +955,7 @@ static void end_run(Conn *c) {
          c->sharedBlocks ? ", through shared memory" : ", over the connection");
     c->sharedBlocks = 0;
     if (c->runNoticed) {
+        atomic_store(&g_noticeUntil, 0); /* one notice for one OK */
         dispatch_async(dispatch_get_main_queue(), ^{
           notice_hide();
         });
@@ -1265,6 +1268,12 @@ static void *serve(void *arg) {
                     break;
 
                 case AUBR_PING:
+                    sent = reply(c->fd, 0, 0, 0, NULL, 0);
+                    break;
+
+                case AUBR_NOTE:
+                    /* OK was pressed: for the next half minute a run of sound may show "Applying ...". */
+                    if (req.a == 1) atomic_store(&g_noticeUntil, now_ns() + 30000000000ull);
                     sent = reply(c->fd, 0, 0, 0, NULL, 0);
                     break;
 

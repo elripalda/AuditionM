@@ -897,6 +897,8 @@ static void poll_actions(Bridge *b) {
     if (button) {
         if (reply.a == AUBR_ACT_OK || reply.a == AUBR_ACT_CANCEL) {
             slog(b, reply.a == AUBR_ACT_OK ? "OK pressed in the host's dialog for the user" : "Cancel pressed in the host's dialog for the user");
+            /* The helper may now say "Applying ..." while the sound is worked in. */
+            if (reply.a == AUBR_ACT_OK) call(b, AUBR_NOTE, 1, 0, NULL, 0, NULL, NULL, 0, NULL);
             if (b->wantHidden) {
                 b->finishing = 1;
                 watch_dialog(b->hostDialog);

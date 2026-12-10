@@ -33,7 +33,8 @@ enum {
     AUBR_POLL_ACTION,   /* a = 1 while the host is previewing -> a = one of AUBR_ACT_*, then cleared */
     AUBR_TEST_ACTION,   /* a = an AUBR_ACT_* to queue, as if clicked (automated tests only) */
     AUBR_SHARE,         /* a = frames per channel wanted -> payload AubrShareReply: sets up shared memory for sound */
-    AUBR_WAKE           /* no payload and no reply: a block is waiting in the shared memory */
+    AUBR_WAKE,          /* no payload and no reply: a block is waiting in the shared memory */
+    AUBR_NOTE           /* a = 1: OK was pressed for the user; sound worked in one go may follow */
 };
 
 /*
