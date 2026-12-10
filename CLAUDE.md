@@ -233,9 +233,17 @@ How sound travels, and why:
 - So sound goes through memory both sides map (`AUBR_SHARE`, `AubrShared` in
   the protocol): copy in, raise a number, wait for the helper to raise its
   own, copy out. No call leaves the process while blocks follow each other.
-  Measured: 0.05 to 0.13 ms a block. The helper watches the number for 30 ms
-  after a block, then waits on the connection again; the stand-in wakes it
-  with one short message (`AUBR_WAKE`).
+  Measured: 0.05 to 0.13 ms a block. After a block the helper looks for the
+  next without pause for 0.3 ms (5 ms while sound is going through faster
+  than it would play), then every tenth of a millisecond until 30 ms have
+  passed, then waits on the connection again; the stand-in wakes it with one
+  short message (`AUBR_WAKE`). The stand-in looks without pause, then lets
+  other threads run for up to 25 ms, and only then sleeps in between. These
+  numbers matter: with a shorter look on one side and an earlier sleep on the
+  other, the two missed each other block after block and a block took a
+  millisecond (seen in the `SPEED` lines of one run). Not done: waking the
+  helper through a FIFO, which Wine writes to without its server, so that the
+  helper could sleep instead of looking, at no cost in time.
 - Blocks longer than 16384 frames, and everything that is not sound, still
   travel over the connection, a block as one message each way (about 0.6 ms).
   `AUBRIDGE_NO_SHARED=1` forces that way, which the test also runs.
