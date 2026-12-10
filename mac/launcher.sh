@@ -419,7 +419,16 @@ EOF
         # What the part inside Audition did (menus, file window, right-click
         # menus, files from Finder). It never writes file names.
         printf '\n=== Inside Audition (last run) ===\n'
-        tail -n 45 "$LOG_DIR/shim.log" 2>/dev/null | cut -c1-200
+        grep -v -E 'autosave: (choosing|the program asked|a copy|the copy)' "$LOG_DIR/shim.log" 2>/dev/null | tail -n 45 | cut -c1-200
+        # Autosave says a few lines for every copy; kept apart so they do not
+        # push everything else out of the lines above.
+        printf '\n=== Autosave and fonts (last run) ===\n'
+        printf 'set to: every %s minutes; font: %s%s\n' "$(head -n 1 "$DATA_DIR/.autosave-minutes" 2>/dev/null || echo 0)" \
+            "$(head -n 1 "$DATA_DIR/.font-choice" 2>/dev/null)" "$([ -f "$DATA_DIR/.font-bold" ] && echo ', bold')"
+        grep -E 'autosave: (ready|not possible|every|switched)|sound watch|fonts:' "$LOG_DIR/shim.log" 2>/dev/null | tail -n 6 | cut -c1-220
+        grep -m 1 'the program asked where to save' "$LOG_DIR/shim.log" 2>/dev/null | cut -c1-240
+        grep -E 'autosave|save window' "$LOG_DIR/shim.log" 2>/dev/null |
+            grep -v -E 'autosave: (ready|not possible|every|switched)|the program asked' | tail -n 14 | cut -c1-220
         # Plugins that were slow, stuck or failed, by name, and how long sound
         # took to go through them: from this run and from the one before,
         # because after a freeze the app has usually been opened again.

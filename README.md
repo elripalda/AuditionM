@@ -22,16 +22,17 @@ run if Windows program files are committed.
 | Opening Audition 1.5, with the registration carried over from the PC | Works |
 | Playback and recording, in Edit View and Multitrack View | Works (the Mac needs an audio input connected to record) |
 | Audition's own effects | Expected to work; not exhaustively tested |
-| Mac Audio Unit effects inside Audition | Works through the plugin bridge, including third-party plugins. One plugin is known to have frozen Audition; a plugin that stops answering is now given up on after a few seconds instead. |
+| Mac Audio Unit effects inside Audition | Works through the plugin bridge, including third-party plugins. A plugin that stops answering is given up on after a few seconds instead of freezing Audition. |
 | A plugin's own window | Opens as a separate Mac window, with Preview, Cancel and OK. Seen working with third-party plugins. |
-| Modern dialog and menu font | On by default, switchable. |
+| A choice of fonts for dialogs and lists, with Bold | New. Passes the automated test with a stand-in program; not yet tried with Audition itself. |
+| Autosave of the sound being edited | New, off until you switch it on. Same state. |
 | Audition's menus in the Mac menu bar, with no menu strip left in its window | Seen working with Audition on a Mac. |
 | Title bars in the colour of their window, the app's own icon in the Dock | Seen working with Audition on a Mac. |
 | The Mac's own file window for Open and Insert | Passes the automated test on a Mac with a stand-in program; not yet reported on with Audition itself. Hold Option while choosing the command to get the Windows one. |
-| Mac plugins sorted by maker in the Effects menu | Reworked for the way Audition really lists plugins; same state as the line above. |
+| Mac plugins sorted by maker in the Effects menu | Seen working with Audition on a Mac. New: a maker's list too long for the screen comes in parts that fit, so no list has to scroll. |
 | Right-click menus as Mac menus | Same state. Menus that Audition draws itself stay as they are. |
 | Opening a sound or an Audition session from Finder, also while Audition is running | Same state. |
-| Plugins, Options and Save a Problem Report in the AuditionM menu | New. Same state. |
+| Plugins, Options, Autosave and Save a Problem Report in the AuditionM menu | Seen working with Audition on a Mac, Autosave excepted. |
 | A setup window and a launch splash of the app's own, in place of script dialogs | New. Checked from pictures taken on a test Mac; not yet tried on a user's Mac. |
 | An icon that follows the Mac's icon style (default, dark, clear, tinted) on macOS 26 | New. All looks drawn and checked with Apple's own icon tool. |
 
@@ -106,6 +107,9 @@ helper that hosts the real plugin.
   get a stand-in.
 - The plugins appear under **Effects > VST**, one submenu per maker. When the
   list has changed, the app chooses **Effects > Refresh Effects List** for you.
+- A maker with more plugins than fit the screen is shown in parts, each named
+  after the first and last plugin in it ("1176 – Avalon"), so no list has to
+  scroll.
 - **AuditionM > Plugins...** lets you choose which makers' plugins are listed,
   while Audition is running. A shorter list is quicker to move through.
 - Opening one shows the plugin's own window on the Mac screen, with Preview,
@@ -121,13 +125,24 @@ helper that hosts the real plugin.
 
 - **Keyboard:** Command works as Ctrl (Cmd+S saves, Cmd+Z undoes) and Option
   works as Alt.
-- **Font:** dialogs and menus use Lucida Grande by default. To try another
-  font installed on the Mac, or to go back to the 2004 look:
+- **Font:** AuditionM > Options > Font in Dialogs and Lists offers a handful
+  of fonts every Mac has, and **Bold**, which goes with any of them.
+  "Standard" is Audition's own look. A change applies the next time AuditionM
+  opens. Any other font installed on the Mac can be named in Terminal:
 
   ```bash
-  "/Applications/AuditionM.app/Contents/MacOS/Audition15" --font "Verdana"
-  "/Applications/AuditionM.app/Contents/MacOS/Audition15" --font classic
+  "/Applications/AuditionM.app/Contents/MacOS/Audition15" --font "Gill Sans"
   ```
+
+- **Autosave:** AuditionM > Autosave, every 2 to 30 minutes. While Audition
+  is idle (nothing playing or recording, nobody at the mouse or keyboard, no
+  effect being worked in), its own Save Copy As is chosen for you and the
+  copy goes to the folder "AuditionM Autosave" in Music, with the time in its
+  name. The sound you have open is not touched and stays "not saved" until
+  you save it yourself. The newest ten copies of each sound are kept. It
+  covers the sound open in Edit View; multitrack sessions are not copied yet.
+  New and not yet tried with Audition itself: try it on something unimportant
+  first.
 
 - **Menus:** Audition's menus are in the Mac menu bar. Quit is in the
   AuditionM menu, as in any Mac app, and so is Audition's Settings. Shortcuts

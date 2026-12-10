@@ -35,9 +35,9 @@ language and give numbered steps.
 | `mac/launcher.sh` | `Contents/Resources` | First-run setup of the Wine prefix, import of the transfer zip, keyboard and font settings, plugin stand-ins, log rotation, problem reports, then `exec`s Wine with `Audition.exe`. bash 3.2, stock macOS tools only. |
 | `mac/build.sh` | CI or a Mac | Downloads the pinned Wine build (URL and sha256 at the top), builds the bridge, assembles and ad-hoc signs the app, zips it. |
 | `mac/ci-smoke-test.sh`, `bridge/ci-bridge-test.sh` | CI | Test everything possible without Adobe files, using placeholder packages and Apple's own Audio Units. |
-| `shim/win/` | Inside Audition | `auditionm.dll` (`shim.c`, `menutext.c`, `redirect.c`, `openfile.c`, `popup.c`, `arrivals.c`), a 32-bit library of our own that the running Audition loads, and `auditionm-start.exe` (`start.c`), which starts Audition and has it load the library. See "In-app shim". |
+| `shim/win/` | Inside Audition | `auditionm.dll` (`shim.c`, `menutext.c`, `redirect.c`, `openfile.c`, `popup.c`, `arrivals.c`, `fonts.c`, `sound.c`, `autosave.c`), a 32-bit library of our own that the running Audition loads, and `auditionm-start.exe` (`start.c`), which starts Audition and has it load the library. See "In-app shim". |
 | `shim/mac/shim_unix.m` | Inside the Wine process | The library's Mac half (`auditionm.so`): the Mac menu bar, title bar colours, the Dock icon, the Mac file window. |
-| `shim/test/menuapp.c`, `shim/ci-shim-test.sh` | CI | A stand-in Windows program with menus, and a test that drives the Mac menu bar through System Events and takes screenshots. |
+| `shim/test/menuapp.c`, `shim/ci-shim-test.sh`, `shim/test/pc-autosave-test.sh` | CI, and the Windows PC | A stand-in Windows program with menus, a test that drives the Mac menu bar through System Events and takes screenshots, and a test of autosave that runs on a Windows PC. |
 | `.github/workflows/build.yml` | GitHub Actions | Builds and tests on every push to `main` and on manual runs; a manual run with `draft=<name>` also puts the build in a draft release, without a tag. |
 | `.github/workflows/ui.yml` | GitHub Actions | Compiles only the native part and takes a picture of every window; with `full=yes` a real first start of the whole app on a stand-in package. Starts by itself when the native part or the launcher changed. |
 
@@ -69,7 +69,7 @@ mint green `#4fe3a1`, dark glass panels, serif wordmark.
 
 What makes the running Audition behave like a Mac app. Nothing in Audition's
 files or code is changed: the library only uses what Windows offers any
-program, and the one code jump it writes is in Wine's own library.
+program, and the code jumps it writes are all in Wine's own libraries.
 
 How it gets there:
 
@@ -120,11 +120,21 @@ What it does:
   again. Where a menu holds 24 or more of the Mac's plugins by that reading,
   it is shown as one submenu per maker, each plugin under its full name; what
   is not a Mac plugin stays below a line.
+- **Long lists in parts.** macOS scrolls a menu taller than the screen, and
+  with a wheel mouse in leaps: on rc2 one notch skipped whole letters of the
+  owner's longest maker list. So a maker's list with more rows than fit the
+  screen (worked out from the screen, 36 at most) is shown as parts that fit,
+  each named after the first and last name in it like a dictionary's guide
+  words ("1176 – Avalon"). Cuts are moved a few names to where neighbouring
+  names differ most; what every name starts with ("UADx ") is left out of the
+  part names; more parts than fit come in parts themselves
+  (`inParts:` in the Mac half).
 - **The app's own entries** in the AuditionM menu, after the program's
   Settings: "Plugins..." (choose makers; the launcher rebuilds the stand-ins
   and the running Audition is told to refresh its list), "Options" (ticks that
   are the switch files below, and the font; they apply at the next start),
-  "Save a Problem Report..." and "Show Log Files". Plugins and the report are
+  "Autosave" (see below; applies at once), "Save a Problem Report..." and
+  "Show Log Files". Plugins and the report are
   the launcher's work: the Mac half writes `launcher <TAB> --plugins` to the
   native part's request pipe, and the native part runs it (`runSideCommand`
   in `AMApp.m`, which accepts those two commands only). Spawning the launcher
@@ -164,16 +174,74 @@ What it does:
   out of the Mac menus; if one of them is a command of the program, the
   window keeps its own menu strip from then on, so nothing becomes
   unreachable.
+- **Two kinds of jump** (`redirect.c`). The first puts the function's bytes
+  back for the length of a call to Wine's own function; fine for file windows
+  and menus, which only the program's main thread shows. The second is for
+  functions any thread may call at any moment (fonts, sound): the first
+  instructions of Wine's function are copied to memory of our own, followed
+  by a jump to the rest, and calling that copy runs Wine's function whole.
+  Only instructions that mean the same wherever they sit are copied; a
+  function that starts with anything else is left alone, with its first
+  bytes in the log. With the pinned Wine every function asked for so far
+  could be given one (seen on GitHub's Mac).
+- **Fonts** (`fonts.c`). Options > Font offers fonts every Mac has, and Bold
+  as a switch of its own (`.font-bold`). Wine's settings (`set_font` in the
+  launcher) only reach font names that are no fonts of their own, such as
+  "MS Shell Dlg"; "MS Sans Serif" and "Tahoma", which a dialog of 2004 asks
+  for, are fonts Wine has, so the settings change nothing there (pictures
+  from GitHub's Mac: every choice gave the same dialog). So when a font was
+  chosen by name, or Bold, a jump at each of gdi32's six functions that make
+  a font passes requests for those dialog fonts on under the chosen name and
+  in bold; other fonts are left alone. `.font-choice` holding `modern` or
+  `classic` means no font was chosen by name ("Standard" in the menu): no
+  jumps, the look of rc1 and rc2. Installed in `DllMain`, because a font made
+  earlier stays as made; the program is already running by then, so its very
+  first fonts may escape.
+- **Autosave** (`autosave.c`, `sound.c`), off until switched on under
+  AuditionM > Autosave. Every few minutes, while the program is idle, its own
+  "Save Copy As" is chosen for the person, and its request for a name to save
+  under (`GetSaveFileName`, the first kind of jump) is answered with a new
+  file in the autosave folder instead of a save window. The program writes
+  the copy itself; the sound that is open keeps its name, place and "not
+  saved" mark. "Idle" means all of: main window shown, enabled and answering
+  from its outermost loop (it is asked where on its stack it answers from; a
+  command of its own, a dialog or a menu shows as hundreds of bytes deeper:
+  2344 on Windows 11 in the stand-in's work loop); nobody at mouse or keyboard
+  for three seconds; no sound played or recorded (jumps of the second kind at
+  winmm's `waveOutWrite`, `waveInAddBuffer` and the `waveIn` start and stop
+  functions; DirectSound is not watched); the command not greyed after the
+  program was told its menu is about to show. A copy is made only when
+  something may be new: the title has the star programs show for unsaved
+  changes (or, in a program that never shows one, its Edit menu's first item
+  is available), and somebody did something since the last copy. Copies are
+  named `<name> (autosave 2026-12-09 14.32.05).wav`; the newest ten of a
+  sound are kept, and a copy that is byte for byte the one before it is
+  dropped. A sound that takes long to write is copied less often (at most a
+  twentieth of the time). After three failed tries, or when the program shows
+  a window of its own instead of asking for a name, autosave stops for the
+  run and says so once. The program's next save window by hand is opened
+  where it would have opened before, not in the autosave folder. Settings are
+  small files in the data folder, read by the Mac half every three seconds
+  when the Windows half asks: `.autosave-minutes`, `.autosave-folder`
+  (default `~/Music/AuditionM Autosave`), `.autosave-keep`. The jumps are
+  only written once autosave is on. Covered: the sound open in the edit view.
+  A session of many tracks has no Save Copy As; the menu says so. Not known
+  until a run with Audition: whether its command is titled "Save Copy As...",
+  whether it asks through `GetSaveFileName`, and whether it minds that its
+  own part of the save window never ran (the stand-in asks with such a part,
+  and the log notes how the program asked).
 
 Source files of the Windows half: `shim.c` (thread, main window, menu bar,
 colours), `menutext.c` (menu to text), `redirect.c` (the jumps),
-`openfile.c`, `popup.c`, `arrivals.c` (files from Finder).
+`openfile.c`, `popup.c`, `arrivals.c` (files from Finder), `fonts.c`,
+`sound.c` (is sound going?), `autosave.c`.
 
 Switches, as empty files in the data folder: `.no-shim`, `.keep-window-menu`,
 `.no-title-tint`, `.classic-open-window`, `.classic-popup-menus`,
-`.flat-plugin-list`, `.program-icon`; for plugins `.all-plugin-variants`,
-`.keep-plugin-dialog`, `.no-plugin-notice`; also `.detailed-logging` and
-`.one-dock-tile`. Most can be ticked under AuditionM > Options.
+`.flat-plugin-list`, `.program-icon`, `.font-bold`; for plugins
+`.all-plugin-variants`, `.keep-plugin-dialog`, `.no-plugin-notice`; also
+`.detailed-logging` and `.one-dock-tile`. Most can be ticked under
+AuditionM > Options.
 The shim writes `shim.log`, and what it read from the menu bar to `menu.log`,
 in the log folder. `shim.log` is written to be read after a user's first run:
 the main window's class and whether it takes dropped files, how the program
@@ -188,7 +256,13 @@ Testing it:
   gcc runs the stand-in program hidden (`MENUAPP_HIDDEN=1`, or `2` for shown
   but far off the screen, which handing files over needs;
   `MENUAPP_LOAD_SHIM=<dll>`) to check menu reading, the menu strip and files
-  arriving as drops. The jumps exist only in the 32-bit build.
+  arriving as drops. The jumps exist only in a 32-bit build, which this PC
+  can make too: `clang --target=i686-pc-windows-msvc` with the Visual Studio
+  and Windows SDK libraries. `shim/test/pc-autosave-test.sh` builds that way
+  and runs a whole autosave cycle against real Windows: the stand-in chooses
+  its own commands on a schedule (`MENUAPP_SCRIPT`), a copy falls due in the
+  middle of its work loop and while it "plays", and the folder is checked.
+  Fonts are tried the same way (`AUDITIONM_FONT_FACE`, `AUDITIONM_FONT_BOLD`).
 - On GitHub's Macs (macOS 26, with a real screen session):
   `shim/ci-shim-test.sh` starts the stand-in program through
   `--shim-run`, reads and clicks the Mac menu bar with System Events, and
@@ -197,9 +271,11 @@ Testing it:
 
 Seen with Audition itself on the owner's Mac (1.0.0-rc1): the menus in the
 Mac menu bar with no strip left in the window, the title bar colour, plugin
-windows, and audio through third-party plugins. Not yet reported on from
-there: the Mac file window, right-click menus, files from Finder, and
-everything added after rc1. The stand-in program now lists plugins the way
+windows, and audio through third-party plugins. With rc2: plugins by maker
+in the Mac menu bar, plugins "faster", and the plugin that froze rc1 working.
+Not yet reported on from there: the Mac file window, right-click menus, files
+from Finder, and everything added after rc2 (lists in parts, the fonts,
+autosave). The stand-in program now lists plugins the way
 Audition was seen to (`MENUAPP_AUDITION_STYLE=1`).
 
 ## Plugin bridge (`bridge/`)
@@ -305,7 +381,9 @@ Learned from real use:
 - With rc1, applying "UADx dbx 160 Compressor" froze Audition for good, while
   other UADx plugins worked. The cause is not known: rc1 kept no log of it
   across the restart. The time limits, the main-thread handling and the logs
-  above were added for this; the next report should name where it stops.
+  above were added for this. With rc2 the owner reports that plugin working
+  and plugins faster; no log came with it, so what the freeze was is still
+  not known.
 
 ## Native windows (`mac/app/`)
 
@@ -426,14 +504,17 @@ Mac app, with every Mac plugin reachable and no visible trace of Wine.
    bit sluggish"): the plugin path made fast and safe against a plugin that
    hangs, menus without a pause, plugins by maker for Audition's real
    layout, a quicker start, and the first entries of the app's own in the
-   AuditionM menu. In 1.0.0-rc2.
-6. Asked for by the owner, not built yet: autosave every few minutes into a
-   folder (thinkable as Audition's own "Save Copy As" chosen on a timer while
-   it is idle, with the save window answered for it the way the open window
-   is; needs care around recording, playback and long files); a plugin
-   manager that hides single plugins, not only makers; a settings window in
-   place of the Options menu; more speed in general. What exactly feels slow
-   outside plugins is not known; the logs now carry times to find out.
+   AuditionM menu. In 1.0.0-rc2, which the owner found working and faster.
+6. From the owner's run of rc2, for rc3: long plugin lists in parts that fit
+   the screen, a choice of fonts with Bold, and autosave of the sound being
+   edited. All pass with the stand-in; none has run with Audition yet.
+   Still asked for and not built: autosave for sessions of many tracks
+   (Audition has no Save Copy As for them; thinkable: its own Save Session
+   on a timer with the file from before kept as a copy, which changes the
+   person's own file and so needs their say); a plugin manager that hides
+   single plugins, not only makers; a settings window in place of the menus;
+   more speed in general. What exactly feels slow outside plugins is not
+   known; the logs carry times to find out.
 7. Then: sharper text, one Dock tile (see "Known behaviour and gaps").
 
 Wine is LGPL: its name may disappear from everyday use, but the credits
@@ -453,7 +534,8 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
   public release is to be a deliberate one, published by the owner or on
   their word. Earlier public test releases and their tags were removed.
   Drafts for the owner so far: `v1.0.0-rc1` (from `ac54ed1`, tried with
-  Audition), then `v1.0.0-rc2` after the owner's first report.
+  Audition), `v1.0.0-rc2` after the owner's first report (tried too), then
+  `v1.0.0-rc3`.
 - GitHub allows 5000 API requests an hour per account, and other tools using
   the same account draw on it too. Watch builds sparingly: one request a
   minute, never `gh run watch`. When a call is refused, wait for the reset.
