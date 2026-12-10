@@ -178,11 +178,14 @@ printf 'from the disc\r\n' >"$D/PAYLOAD.TXT"
 printf '[autorun]\r\nopen=SETUP.EXE\r\n' >"$D/AUTORUN.INF"
 hdiutil makehybrid -quiet -iso -joliet -default-volume-name STANDIN -o "$T/standin.iso" "$D"
 # What the setup window's quick check says: 6 is "an installer", 0 a transfer package.
+# (These answer with a code on purpose: no failure report for them.)
+trap - ERR
 set +e
 "$LAUNCH" --check-package "$T/standin.iso"; ISO_CODE=$?
 "$LAUNCH" --check-package "$D"; DISC_CODE=$?
 "$LAUNCH" --check-package "$T/Audition15-Transfer.zip"; ZIP_CODE=$?
 set -e
+trap show_logs ERR
 echo "    check: disc image $ISO_CODE, disc folder $DISC_CODE, transfer package $ZIP_CODE"
 [ "$ISO_CODE" = 6 ] && [ "$DISC_CODE" = 6 ] && [ "$ZIP_CODE" = 0 ]
 LETTERS_BEFORE="$(ls "$PREFIX/dosdevices" | tr '\n' ' ')"
@@ -192,7 +195,8 @@ grep -q 'MZ stand-in installed' "$INSTALLED/Audition.exe"
 sed 's/^/    /' "$INSTALLED/install-check.txt"
 grep -q 'cdrom=yes' "$INSTALLED/install-check.txt"
 grep -q 'payload=from the disc' "$INSTALLED/install-check.txt"
-"$LAUNCH" --wine reg query 'HKLM\Software\Adobe\Audition\1.5' /v InstalledBy | tr -d '\r' | grep -q standin-setup
+# Written by a 32-bit program, so in the 32-bit view, where Audition reads too.
+"$LAUNCH" --wine 'C:\windows\syswow64\reg.exe' query 'HKLM\Software\Adobe\Audition\1.5' /v InstalledBy | tr -d '\r' | grep -q standin-setup
 test ! -f "$T/data/.setup-unfinished"
 LETTERS_AFTER="$(ls "$PREFIX/dosdevices" | tr '\n' ' ')"
 echo "    drive letters before: $LETTERS_BEFORE"
