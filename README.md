@@ -10,10 +10,11 @@ with the Wine compatibility layer inside, so it opens with a double-click and
 needs no other software.
 
 **This project is not affiliated with or endorsed by Adobe, and it contains no
-Adobe software.** You need your own licensed copy of Audition 1.5, installed
-on a Windows PC. The app imports that copy on your Mac; nothing of Adobe's is
-ever stored in this repository or in its releases, and the build refuses to
-run if Windows program files are committed.
+Adobe software.** You need your own licensed copy of Audition 1.5: either
+installed on a Windows PC, from which the app imports it, or Adobe's installer
+or disc with your serial number. Nothing of Adobe's is ever stored in this
+repository or in its releases, and the build refuses to run if Windows
+program files, installers or disc images are committed.
 
 ## What works
 
@@ -24,17 +25,21 @@ run if Windows program files are committed.
 | Audition's own effects | Expected to work; not exhaustively tested |
 | Mac Audio Unit effects inside Audition | Works through the plugin bridge, including third-party plugins. A plugin that stops answering is given up on after a few seconds instead of freezing Audition. |
 | A plugin's own window | Opens as a separate Mac window, with Preview, Cancel and OK. Seen working with third-party plugins. |
-| A choice of fonts for dialogs and lists, with Bold | New. Passes the automated test with a stand-in program; not yet tried with Audition itself. |
-| Autosave of the sound being edited | New, off until you switch it on. Same state. |
+| A choice of fonts for dialogs and lists, with Bold | Passes the automated test with a stand-in program; not yet reported on with Audition itself. |
+| Autosave of the sound being edited | Off until you switch it on. Seen working with Audition on a Mac. |
+| Favourite Plugins and Recent Plugins at the top of the Effects menu | New in 1.0. Passes the automated test with a stand-in program. |
+| The running Audition's Dock tile with the app's icon, and its recent files on a right click | New in 1.0. Same state. |
+| Sharper Text on Retina screens | New in 1.0, experimental, off until you switch it on. |
+| Setting up from Adobe's installer, the disc, a copy of it or a disc image | New in 1.0. Passes the automated test with a stand-in installer; not yet tried with Adobe's own. |
 | Audition's menus in the Mac menu bar, with no menu strip left in its window | Seen working with Audition on a Mac. |
-| Title bars in the colour of their window, the app's own icon in the Dock | Seen working with Audition on a Mac. |
+| Title bars in the colour of their window | Seen working with Audition on a Mac. |
 | The Mac's own file window for Open and Insert | Passes the automated test on a Mac with a stand-in program; not yet reported on with Audition itself. Hold Option while choosing the command to get the Windows one. |
 | Mac plugins sorted by maker in the Effects menu | Seen working with Audition on a Mac. New: a maker's list too long for the screen comes in parts that fit, so no list has to scroll. |
-| Right-click menus as Mac menus | Same state. Menus that Audition draws itself stay as they are. |
+| Right-click menus as Mac menus | Passes the automated test with a stand-in program; not yet confirmed with Audition itself. Menus that Audition draws itself stay as they are. |
 | Opening a sound or an Audition session from Finder, also while Audition is running | Same state. |
-| Plugins, Options, Autosave and Save a Problem Report in the AuditionM menu | Seen working with Audition on a Mac, Autosave excepted. |
-| A setup window and a launch splash of the app's own, in place of script dialogs | New. Checked from pictures taken on a test Mac; not yet tried on a user's Mac. |
-| An icon that follows the Mac's icon style (default, dark, clear, tinted) on macOS 26 | New. All looks drawn and checked with Apple's own icon tool. |
+| Plugins, Options, Autosave and Save a Problem Report in the AuditionM menu | Seen working with Audition on a Mac. |
+| A setup window and a launch splash of the app's own, in place of script dialogs | Seen working on a Mac. |
+| An icon that follows the Mac's icon style (default, dark, clear, tinted) on macOS 26 | All looks drawn and checked with Apple's own icon tool. |
 
 Known limits:
 
@@ -46,9 +51,18 @@ Known limits:
 
 ## How to use it
 
-### 1. On the Windows PC: make the transfer package
+### 1. What to set up from
 
-With Audition 1.5 installed and registered, run this from the repository:
+Either of these:
+
+- **A. From the Windows PC where Audition 1.5 is installed** (known to work):
+  make a transfer package, as below.
+- **B. From Adobe's installer** (new in 1.0, not yet tried with Adobe's
+  own installer): Adobe's `Setup.exe`, the disc, a copy of the disc, or a disc
+  image (`.iso`, `.cdr`, `.dmg`), and your serial number. Skip to step 2.
+
+With Audition 1.5 installed and registered on the PC, run this from the
+repository:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\package-install.ps1
@@ -79,11 +93,16 @@ xattr -dr com.apple.quarantine "/Applications/AuditionM.app"
 
 ### 4. First launch
 
-Open the app. A setup window asks for `Audition15-Transfer.zip`: drop it in and
-press Start. It then shows three steps (preparing the Mac, installing your
-copy, finding your Mac plugins), asks for the microphone on the way, and
-starts Audition. Later launches show a short splash and go straight to
-Audition.
+Open the app. A setup window asks for your copy of Audition: drop in
+`Audition15-Transfer.zip`, or Adobe's installer, disc or disc image, and press
+Start. It then shows three steps (preparing the Mac, installing your copy,
+finding your Mac plugins), asks for the microphone on the way, and starts
+Audition. Later launches show a short splash and go straight to Audition.
+
+From Adobe's installer, its own windows open during the second step. Go
+through them as on a PC and type your serial number where it asks; AuditionM
+never sees or keeps it. A disc or disc image is shown to the installer as a
+CD drive, and a disc image is closed again afterwards.
 
 If Audition says "The product not installed properly", the transfer package
 was made without the Windows install record. Make it again with the current
@@ -99,6 +118,10 @@ Audition 1.5 can only load 32-bit Windows VST plugins. To let it use the Audio
 Units on the Mac, the app makes a small stand-in VST for each one and runs a
 helper that hosts the real plugin.
 
+- **Favourite Plugins** and **Recent Plugins** are at the top of the Effects
+  menu. Hold Option while choosing any plugin to add it to the favourites, or
+  to take it out. Recent Plugins keeps the last ten you used. Both need the
+  list sorted by maker, which is on unless you switched it off.
 - At first start the app looks at the effect plugins on the Mac. Each plugin
   is examined once and remembered; with several hundred this takes a few
   minutes.
@@ -151,6 +174,13 @@ helper that hosts the real plugin.
 - **Opening from Finder:** right-click a sound, choose Open With, then
   AuditionM. Audition 1.5 session files (`.ses`) open with a double-click.
   If Audition is already running, the file opens in it.
+- **Dock:** while Audition runs, its Dock tile shows the app's icon, and a
+  right click on it lists Audition's recent files.
+- **Sharper Text** (AuditionM > Options, experimental): on a Retina screen,
+  Audition is drawn with twice the pixels, so text is crisper. Some of
+  Audition's own drawing may come out small or look odd; switch it off again
+  if so. It applies the next time AuditionM opens, and does nothing on a
+  screen that is not Retina.
 - **The icon** follows System Settings > Appearance > Icon & widget style on
   macOS 26, like Apple's own: white tile by default, dark tile with Dark, and
   the clear and tinted looks. Older systems show the white tile.

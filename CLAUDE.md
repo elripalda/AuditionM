@@ -21,8 +21,9 @@ language and give numbered steps.
   record contains the user's name and serial. List key and value *names* only.
 - Do not patch, bypass or fake Audition's registration check. Either the
   user's own install record is carried over as-is, or Adobe's own installer
-  is run with the user's own serial number (`--install`, experimental and
-  untried). Nothing else.
+  is run and asks for the user's own serial number in its own window (see
+  "Setting up from Adobe's installer"). The app never asks for, sees, stores
+  or logs a serial. Nothing else.
 - This repository is public. Keep personal details about any user's machines,
   plugins or accounts out of files, commit messages and logs.
 
@@ -144,6 +145,31 @@ What it does:
   under Rosetta, which lists a different set of plugins.
 - **Title bars** take the colour sampled from the top of each window.
 - **Dock icon**: the app's own, in place of the one in the Windows program.
+  Wine builds an icon from the program file when its driver starts and hands
+  it to the Dock once, when the first window makes the process a regular app
+  (`set_app_icon` and `transformProcessToForeground` in winemac.drv). The Mac
+  half clears the driver's copy (`setApplicationIcon:nil` on
+  `WineApplicationController`) as soon as it starts, and every half second
+  checks the picture showing; one that is not ours is replaced (20 times at
+  most, 2 s apart). rc3 showed Audition's own icon as the running tile; the
+  stand-in had no icon then, so the old code was never tested. It has one now
+  (an orange square, made by the test), and `AUDITIONM_TEST_ICON_LATE=1`
+  skips the early clearing to see the replacing.
+- **Dock menu**: `applicationDockMenu:` is added to Wine's delegate class
+  (`class_addMethod`; Wine has none). It lists the program's recent files:
+  numbered items with a path in the first menu ("1 C:\Takes\take.wav"),
+  shown by file name, each posting that item's command. Only their count is
+  logged, and `menu.log` writes "(numbered entry, not logged)" for any item
+  that starts with a number and a space.
+- **Favourite and recent plugins**: `plugin-favorites.txt` (200 at most) and
+  `plugin-recent.txt` (10, newest first) in the data folder, by full plugin
+  name, not command (Audition numbers its plugin commands afresh when its
+  list changes). Shown as "Favourite Plugins" and "Recent Plugins" at the top
+  of the top-level menu that holds the plugins sorted by maker, so they need
+  that sorting (`.flat-plugin-list` turns both off). Option held while
+  choosing a plugin adds or removes it and does not open it. Whether System
+  Events can hold Option for a menu click is not known; the test writes the
+  favourites file and tries Option for information.
 - **Open and Insert** show the Mac file window: a five-byte jump at the start
   of Wine's `GetOpenFileNameA/W` leads to the library; Wine's own function is
   used when Option is held. Save windows are untouched.
@@ -241,9 +267,21 @@ colours), `menutext.c` (menu to text), `redirect.c` (the jumps),
 `openfile.c`, `popup.c`, `arrivals.c` (files from Finder), `fonts.c`,
 `sound.c` (is sound going?), `autosave.c`.
 
+- **Sharper Text** (`.sharper-text`, experimental): applied by the launcher
+  (`apply_sharper_text`) only when the main screen's scale is 2 or more:
+  `RetinaMode=y` under Wine's Mac Driver key, `LogPixels` 192, and a default
+  value `HIGHDPIAWARE` under `AppCompatFlags\Layers` (read by Wine 11 for
+  every program, `sysparams.c`), without which Wine draws the program at the
+  old size and enlarges the picture. Switched off, all three are put back;
+  `.sharper-applied` holds on or off. The launcher exports
+  `AUDITIONM_PIXELS_PER_POINT` so the Mac half places right-click menus in
+  points. `AUDITIONM_TEST_SCREEN_SCALE` pretends a Retina screen for the test.
+  How Audition 1.5 looks with it is not known: a program of 2004 may draw
+  some things at fixed pixel sizes.
+
 Switches, as empty files in the data folder: `.no-shim`, `.keep-window-menu`,
 `.no-title-tint`, `.classic-open-window`, `.classic-popup-menus`,
-`.flat-plugin-list`, `.program-icon`, `.font-bold`; for plugins
+`.flat-plugin-list`, `.program-icon`, `.font-bold`, `.sharper-text`; for plugins
 `.all-plugin-variants`, `.keep-plugin-dialog`, `.no-plugin-notice`; also
 `.detailed-logging` and `.one-dock-tile`. Most can be ticked under
 AuditionM > Options.
@@ -285,9 +323,10 @@ Seen with Audition itself on the owner's Mac (1.0.0-rc1): the menus in the
 Mac menu bar with no strip left in the window, the title bar colour, plugin
 windows, and audio through third-party plugins. With rc2: plugins by maker
 in the Mac menu bar, plugins "faster", and the plugin that froze rc1 working.
-Not yet reported on from there: the Mac file window, right-click menus, files
-from Finder, and everything added after rc2 (lists in parts, the fonts,
-autosave). The stand-in program now lists plugins the way
+With rc3: the lists in parts and autosave working, and Audition's own icon
+as the running Dock tile (fixed for 1.0). Not yet clearly reported on: the Mac
+file window, right-click menus, files from Finder (possibly confirmed, see
+"Road to 1.0"), the fonts, and everything added for 1.0. The stand-in program now lists plugins the way
 Audition was seen to (`MENUAPP_AUDITION_STYLE=1`).
 
 ## Plugin bridge (`bridge/`)
@@ -438,8 +477,34 @@ tint), not a system material, so it looks the same on every macOS version.
 - Commands the native part passes straight to the launcher, without becoming
   an app with windows, are listed in `AMIsSession` in `main.m`; a new
   launcher option that starts no session belongs in that list.
-- Not done: installing straight from Adobe's installer (the form reveals a
-  serial field and says so).
+- The setup window takes Adobe's installer too (`setup-installer` and
+  `progress-installer` in the pictures): no serial field; a note says Adobe's
+  installer asks for it in its own window. The phase `installer` keeps step
+  two up, reading "In Adobe's installer", with a slower bar.
+
+## Setting up from Adobe's installer
+
+`install_from_source` in the launcher, used by the setup window, by
+`--install <source>` and by the maintenance menu. Sources: `Setup.exe` or an
+`.msi`; a folder or disc holding one (the `open=` of `autorun.inf` first, then
+the `Setup.exe` nearest the top, then an `.msi`); a disc image (`.iso`,
+`.cdr`, `.dmg`, `.img`, `.toast`, mounted with `hdiutil` and detached when
+done, also on an error). The folder of the installer is given a drive letter
+from R on (a `dosdevices` link and `"r:"="cdrom"` under
+`HKLM\Software\Wine\Drives`), so the installer sees a CD; the letter is
+taken away afterwards. The installer runs through the session app
+(`name_session`), so the Dock says AuditionM, and the launcher waits for the
+Wine server to go quiet (two hours at most). Then Audition.exe is looked for;
+installed elsewhere than the usual folder, a link is made there. Return codes:
+1 nothing to install found, 2 no Audition.exe afterwards, 3 the image would
+not open. `--check-package` answers 6 for an installer source.
+
+Tested with a stand-in installer (`mac/test/standin-setup.c`) on an `.iso`
+made with `hdiutil makehybrid` in the smoke test: it checks it was started
+from a CD drive, reads a file from its disc, and writes a placeholder
+Audition.exe and a registry value. Not yet tried with Adobe's installer of
+2004, which may need things the stand-in does not (InstallShield, a reboot
+request, a second disc). The transfer package stays the way known to work.
 
 ## On a user's Mac
 
@@ -487,6 +552,28 @@ tint), not a system material, so it looks the same on every macOS version.
   hands them to.
 - The Option-key maintenance menu and the maker chooser window have not been
   confirmed on a real Mac.
+- Audit for 1.0 (findings fixed): descriptors opened with `O_CLOEXEC` and the
+  launcher spawned with `POSIX_SPAWN_CLOEXEC_DEFAULT`, so no pipe end reaches
+  Wine or the helper; a side command (`--plugins`, `--report`) is stopped when
+  Audition exits; `ui_send` checks the native part is alive before writing;
+  `launcher.log` and `setup.log` trimmed past 1 MB; `.setup-unfinished` marks
+  an import or installer run that did not finish, so the next start offers
+  setup again; time limits on `wineserver -w` and the plugin `--list` calls;
+  backups of a started-over prefix kept to the newest two; the bridge port
+  per user (`47815 + uid % 1000`); in the helper, plugin input read only
+  within the buffer, the shared memory's sizes taken from what this side made,
+  an autorelease pool per shared block, the window's observer removed with
+  it, a wait instead of a spin when out of descriptors, the descriptor limit
+  raised, and the main-thread watch not ending the helper while a plugin's
+  own question keeps the main thread turning; in the stand-in, its timer, log
+  and Winsock let go when a host unloads it, and settings that grew between
+  two asks refused; in autosave, files over 64 MB not compared byte by byte
+  and the answer to a save request not raced; menu announcements skipped for
+  a second after the program did not answer one; `start.c` frees the
+  injected path only once the thread has finished; `package-install.ps1`
+  works on 32-bit Windows, includes what Windows kept in VirtualStore, writes
+  each key under both WOW6432Node and the plain path, and no longer puts the
+  Windows user name in the manifest.
 - The report summary reads only `wine.log`; a failed run may be in
   `wine.1.log` if Audition was reopened.
 
@@ -527,7 +614,15 @@ Mac app, with every Mac plugin reachable and no visible trace of Wine.
    single plugins, not only makers; a settings window in place of the menus;
    more speed in general. What exactly feels slow outside plugins is not
    known; the logs carry times to find out.
-7. Then: sharper text, one Dock tile (see "Known behaviour and gaps").
+7. For 1.0 (asked for after rc3, where the owner found the lists in parts
+   and autosave working): the running tile with the app's icon, Favourite and
+   Recent Plugins, recent files in the Dock menu, Sharper Text, setup from
+   Adobe's installer or disc, and the audit above. The owner's words about
+   right-click menus and opening from Finder ("max out right click menus,
+   double clicking the sound session finder") were read as those working,
+   but that is not certain; ask.
+8. Then: one Dock tile (see "Known behaviour and gaps"), autosave of
+   sessions, a plugin manager for single plugins.
 
 Wine is LGPL: its name may disappear from everyday use, but the credits
 (About window, README) must keep naming it and where its source is.
@@ -546,8 +641,9 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
   public release is to be a deliberate one, published by the owner or on
   their word. Earlier public test releases and their tags were removed.
   Drafts for the owner so far: `v1.0.0-rc1` (from `ac54ed1`, tried with
-  Audition), `v1.0.0-rc2` after the owner's first report (tried too), then
-  `v1.0.0-rc3`.
+  Audition), `v1.0.0-rc2` after the owner's first report (tried too),
+  `v1.0.0-rc3` (from `7c33a7c`, tried), then `v1.0.0`, meant by the owner as
+  the first public release once they publish it themselves.
 - GitHub allows 5000 API requests an hour per account, and other tools using
   the same account draw on it too. Watch builds sparingly: one request a
   minute, never `gh run watch`. When a call is refused, wait for the reset.
