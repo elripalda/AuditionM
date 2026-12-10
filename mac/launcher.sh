@@ -425,7 +425,7 @@ EOF
         awk -F'\t' '
             $1 == 0 { if (name != "") printf "  %s (%d)\n", name, count; name = $5; count = 0; next }
             { count++ }
-            $1 == 1 && $5 ~ /^(Open\.\.\.|Open As\.\.\.|Open Session\.\.\.|Import\.\.\.|Refresh Effects List|Settings\.\.\.|Preferences\.\.\.|Exit|Quit)$/ {
+            $1 == 1 && $5 ~ /^(Open\.\.\.|Open As\.\.\.|Open Session\.\.\.|Import\.\.\.|Save|Save As\.\.\.|Save Copy As\.\.\.|Save All|Save Session|Save Session As\.\.\.|Refresh Effects List|Settings\.\.\.|Preferences\.\.\.|Exit|Quit)$/ {
                 found = found "      has: " $5 " (in " name ")\n"
             }
             END { if (name != "") printf "  %s (%d)\n", name, count; printf "%s", found }
