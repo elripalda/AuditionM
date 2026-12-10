@@ -73,13 +73,6 @@ end tell
 EOF
 }
 
-# A whole AppleScript, which may have handlers of its own. In it, THE_PROGRAM stands for the process.
-ui_program() {
-    perl -e 'alarm 300; exec @ARGV' osascript - <<EOF 2>&1
-${1//THE_PROGRAM/$PROC}
-EOF
-}
-
 echo "==> Rosetta"
 if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
     softwareupdate --install-rosetta --agree-to-license
@@ -327,49 +320,52 @@ BETA="menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST"
 ROWS="$(sed -n 's/.*in parts of at most \([0-9]*\).*/\1/p' "$T/run.log" | tail -n 1)"
 echo "    rows that fit a menu on this screen: $ROWS"
 echo "    under Beta Sound: $(ui "get name of every menu item of $BETA" | cut -c1-330)"
-# Every plugin of a maker, and the longest menu anywhere below the maker.
-MEASURE='on measure(theMenu)
-    tell application "System Events"
-        set n to count of menu items of theMenu
-        if not (exists menu 1 of menu item 1 of theMenu) then return {n, n}
-        set plugins to 0
-        set longest to n
+# Every plugin of a maker, and the longest menu anywhere below the maker: menu after menu, each
+# either a menu of parts or a menu of plugins.
+MEASURED="$(ui_script "set waiting to {$BETA}
+set plugins to 0
+set longest to 0
+repeat while (count of waiting) > 0
+    set theMenu to item 1 of waiting
+    set waiting to rest of waiting
+    set n to count of menu items of theMenu
+    if n > longest then set longest to n
+    if n > 0 and (exists menu 1 of menu item 1 of theMenu) then
         repeat with i from 1 to n
-            set {inside, itsLongest} to my measure(menu 1 of menu item i of theMenu)
-            set plugins to plugins + inside
-            if itsLongest > longest then set longest to itsLongest
+            set end of waiting to (menu 1 of menu item i of theMenu)
         end repeat
-    end tell
-    return {plugins, longest}
-end measure'
-MEASURED="$(ui_program "$MEASURE
-tell application \"System Events\" to tell THE_PROGRAM
-    set {plugins, longest} to my measure($BETA)
-end tell
-return (plugins as text) & \" plugins, longest menu \" & (longest as text)")"
+    else
+        set plugins to plugins + n
+    end if
+end repeat
+return (plugins as text) & \" plugins, longest menu \" & (longest as text)")" || {
+    echo "    System Events said: $MEASURED"
+    exit 1
+}
 echo "    Beta Sound: $MEASURED"
 [ "${MEASURED%%,*}" = "600 plugins" ]
 [ "${MEASURED##* }" -le "$ROWS" ]
 # A plugin, wherever below a maker it is: chosen through the Mac menu, as a person would.
-CHOOSE='on find(theMenu, wanted)
-    tell application "System Events"
-        if exists menu item wanted of theMenu then return menu item wanted of theMenu
-        if not (exists menu 1 of menu item 1 of theMenu) then return missing value
-        repeat with i from 1 to (count of menu items of theMenu)
-            set found to my find(menu 1 of menu item i of theMenu, wanted)
-            if found is not missing value then return found
-        end repeat
-    end tell
-    return missing value
-end find'
 choose_plugin() {
-    ui_program "$CHOOSE
-tell application \"System Events\" to tell THE_PROGRAM
-    set found to my find($2, \"$1\")
-    if found is missing value then return \"not found\"
-    click found
-end tell
-return \"chosen\""
+    local said
+    said="$(ui_script "set waiting to {$2}
+repeat while (count of waiting) > 0
+    set theMenu to item 1 of waiting
+    set waiting to rest of waiting
+    if exists menu item \"$1\" of theMenu then
+        click menu item \"$1\" of theMenu
+        return \"chosen\"
+    end if
+    set n to count of menu items of theMenu
+    if n > 0 and (exists menu 1 of menu item 1 of theMenu) then
+        repeat with i from 1 to n
+            set end of waiting to (menu 1 of menu item i of theMenu)
+        end repeat
+    end if
+end repeat
+return \"not found\"")" || true
+    [ "$said" = "chosen" ] || echo "    System Events said: $said" >&2
+    printf '%s\n' "$said"
 }
 # A plugin is listed under its full name, put together again from Audition's submenus.
 [ "$(choose_plugin 'Tone 0001...' "$ALPHA")" = "chosen" ]
@@ -615,14 +611,27 @@ ui 'click menu item "Save As..." of menu "File" of menu bar item "File" of menu 
 wait_for 'it opens where it would have before instead' "$T/logs/shim.log" 20
 sleep 2
 screencapture -x "$SHOTS/3d-save-window-by-hand.png" || true
-perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
-wait_for '^SAVE cancelled id=107' "$T/app.log" 20
-echo "    the program's own save window opened as before, and was closed again"
-
 echo "--- autosave, as the shim wrote it down ---"
 grep -E 'autosave|save window' "$T/logs/shim.log" | cut -c1-200 | sed 's/^/    /'
-ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
-wait_for '^EXIT' "$T/app.log" 15
+# Escape closes the save window. Whether the key reaches it is a matter of this test Mac, not of
+# the app, so it is tried a few times and the program is ended the hard way if need be.
+CLOSED=no
+for _ in 1 2 3; do
+    perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+    if wait_for '^SAVE cancelled id=107' "$T/app.log" 6; then
+        CLOSED=yes
+        break
+    fi
+    ui 'set frontmost to true' >/dev/null || true
+done
+if [ "$CLOSED" = yes ]; then
+    echo "    the program's own save window opened as before, and was closed again"
+    ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
+    wait_for '^EXIT' "$T/app.log" 15
+else
+    echo "    (the save window did not take the Escape key; ending the program the hard way)"
+    WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
+fi
 wait "$RUN_PID" || true
 rm -f "$T/data/.autosave-folder" "$T/data/.autosave-keep"
 

@@ -798,10 +798,11 @@ static BOOL touched_since_last_copy(void) {
         return TRUE;
     }
     input.cbSize = sizeof(input);
-    if (ignore_input || !GetLastInputInfo(&input) || input.dwTime == 0) {
+    if (ignore_input || !GetLastInputInfo(&input)) {
         return TRUE;
     }
-    return (LONG)(input.dwTime - last_copy_started) > 0;
+    /* A time of 0 is Wine's way of saying that nobody has touched anything yet. */
+    return input.dwTime != 0 && (LONG)(input.dwTime - last_copy_started) > 0;
 }
 
 /* The menu of the menu bar that holds a command; -1 if none does. */
