@@ -280,12 +280,23 @@ tint), not a system material, so it looks the same on every macOS version.
   Info.plist sits beside the real loader. On GitHub's Macs the registered
   name, the menu bar title and the Dock tile all read AuditionM. Not yet
   confirmed on a user's Mac.
-- A user who keeps the app in the Dock may see two tiles while it runs: the
-  kept one, and the session's. And "Keep in Dock" chosen on the running tile
-  keeps the small app inside, which cannot start Audition by itself. Being
-  tried: the running program counted as the app itself (`name_session` in
-  the launcher, `AUDITIONM_IDENTITY=app` or `.one-dock-tile`); the shim test
-  keeps the app in the Dock and takes a picture of each way.
+- A user who keeps the app in the Dock sees two tiles while it runs: the kept
+  one, and the session's (seen on GitHub's Mac, `1-menu-bar.png`). And "Keep
+  in Dock" chosen on the running tile keeps the small app inside, which
+  cannot start Audition by itself: clicking it later does nothing.
+  The way out being tried: the running program counted as the app itself
+  (`name_session` in the launcher, `AUDITIONM_IDENTITY=app` or
+  `.one-dock-tile`). Seen so far (`8-as-the-app-itself.png`): one tile, with
+  the running dot under the kept one. But System Events then calls the
+  program "background only", the test could not bring it to the front, and
+  whether its menu bar shows is not known; the app's Info.plist says
+  `LSUIElement`, which is the likely reason. Still to do before this can be
+  the default: take `LSUIElement` out of `mac/Info.plist` (the native part
+  already makes itself an accessory in code), make the native part's
+  fallback in `sessionApplication` skip itself, pass a Dock "Quit" on to the
+  session, and handle files opened from Finder in the Mac half as well,
+  because with two processes of one app it is not known which of them macOS
+  hands them to.
 - The Option-key maintenance menu and the maker chooser window have not been
   confirmed on a real Mac.
 - The report summary reads only `wine.log`; a failed run may be in
