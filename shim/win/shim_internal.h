@@ -49,6 +49,20 @@ void shim_original_begin(struct shim_redirect *redirect); /* then call redirect-
 void shim_original_end(struct shim_redirect *redirect);
 BOOL shim_inside_original(void); /* this thread is between a begin and its end */
 
+/*
+ * The other kind of jump, for functions any thread may call at any moment:
+ * ours looks at the call and then calls `original`, which runs Wine's
+ * function whole. No bytes are put back.
+ */
+struct shim_passing {
+    BYTE *target;   /* start of the function in Wine's library */
+    void *original; /* call this to run Wine's function */
+    BOOL active;
+};
+
+BOOL shim_passing_install(struct shim_passing *passing, void *target, void *replacement);
+void shim_code_start(void *target, char *text, size_t room); /* its first bytes as text, for the log */
+
 /* openfile.c */
 void open_file_install(void);
 BOOL open_file_answers(void);                /* the program's requests for a file to open come to us */
@@ -58,6 +72,9 @@ void open_file_hand_cancel(void);
 
 /* popup.c */
 void popup_install(void);
+
+/* fonts.c: bolder text, when asked for */
+void fonts_install(void);
 
 /* arrivals.c: files handed over from outside, such as a sound double-clicked in Finder */
 void arrivals_install(void);

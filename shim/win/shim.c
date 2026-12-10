@@ -738,6 +738,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         if (GetEnvironmentVariableA("AUDITIONM_MENU_DUMP", dump_path, sizeof(dump_path)) == 0) {
             dump_path[0] = 0;
         }
+        /* Before the program makes more of its fonts: one made earlier stays as it was made. */
+        fonts_install();
         hide_window_menu = !shim_env_is_set("AUDITIONM_KEEP_WINDOW_MENU");
         tint_title_bars = !shim_env_is_set("AUDITIONM_NO_TITLE_TINT");
         refresh_effects = shim_env_is_set("AUDITIONM_REFRESH_EFFECTS");

@@ -389,6 +389,135 @@ static NSString *without_dots(NSString *title) {
     return kept;
 }
 
+/*
+ * A maker with hundreds of plugins gives a menu far taller than the screen.
+ * macOS scrolls such a menu, and with a wheel mouse it scrolls in leaps: one
+ * notch can skip dozens of names. So a list that would not fit is shown as
+ * parts that do, each named after the first and last of what it holds, like
+ * the guide words at the top of a dictionary page: "1176 – Avalon".
+ */
+
+/* How many rows a menu can have, on the screen with the menu bar, before it has to scroll. */
+static NSUInteger rows_that_fit(void) {
+    const char *forced = getenv("AUDITIONM_TEST_MENU_ROWS");
+    if (forced != NULL && atoi(forced) >= 8) {
+        return (NSUInteger)atoi(forced);
+    }
+    NSScreen *screen = NSScreen.screens.firstObject;
+    CGFloat height = screen != nil ? screen.visibleFrame.size.height : 800;
+    NSFont *font = [NSFont menuFontOfSize:0];
+    CGFloat row = MAX(26.0, ceil(font.ascender - font.descender) + 8.0);
+    NSInteger rows = (NSInteger)floor(height / row) - 2;
+    return (NSUInteger)MAX(14, MIN(rows, 36));
+}
+
+/* Where two names first differ, capital and small letters counted as the same. */
+static NSUInteger first_difference(NSString *a, NSString *b) {
+    NSString *la = a.lowercaseString, *lb = b.lowercaseString;
+    NSUInteger n = MIN(la.length, lb.length), i = 0;
+    while (i < n && [la characterAtIndex:i] == [lb characterAtIndex:i]) {
+        i++;
+    }
+    return i;
+}
+
+/* `name` up to the end of the word that holds position `at`: enough of it to tell it from its neighbour. */
+static NSString *guide_word(NSString *name, NSUInteger at) {
+    NSCharacterSet *space = [NSCharacterSet whitespaceCharacterSet];
+    NSUInteger end = MIN(at, name.length);
+    while (end < name.length && ![space characterIsMember:[name characterAtIndex:end]]) {
+        end++;
+    }
+    NSString *word = [[name substringToIndex:end] stringByTrimmingCharactersInSet:space];
+    if (word.length == 0) {
+        word = name;
+    }
+    if (word.length > 24) {
+        word = [[word substringToIndex:23] stringByAppendingString:@"…"];
+    }
+    return word;
+}
+
+/* How much every name starts with in common, in whole words: "UADx " for one maker's list. */
+static NSUInteger shared_start(NSArray<NSString *> *names) {
+    NSString *first = names.firstObject;
+    NSUInteger shared = first.length;
+    for (NSString *name in names) {
+        shared = MIN(shared, first_difference(first, name));
+        if (shared == 0) {
+            return 0;
+        }
+    }
+    while (shared > 0 && [first characterAtIndex:shared - 1] != ' ') {
+        shared--;
+    }
+    return shared;
+}
+
+/* `items` (sorted by name) as they are if they fit a menu, else as submenus of parts that fit. */
+- (NSMutableArray<AMNode *> *)inParts:(NSMutableArray<AMNode *> *)items {
+    NSUInteger fit = rows_that_fit(), count = items.count;
+    if (count <= fit) {
+        return items;
+    }
+
+    /* The names the parts are called after: without dots, and without what all of them start with. */
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
+    for (AMNode *item in items) {
+        [names addObject:without_dots(item.title)];
+    }
+    NSUInteger skip = shared_start(names);
+    for (NSUInteger i = 0; skip > 0 && i < count; i++) {
+        if (names[i].length > skip) {
+            names[i] = [names[i] substringFromIndex:skip];
+        }
+    }
+
+    /*
+     * Parts of about the same size, a little under what fits, so each cut
+     * can be moved a few names to where the names differ most: between two
+     * letters rather than inside a run of names that start alike.
+     */
+    NSUInteger usual = fit - MIN(fit / 4, (NSUInteger)8);
+    NSUInteger parts = (count + usual - 1) / usual;
+    NSUInteger per = (count + parts - 1) / parts;
+    NSUInteger reach = MIN(per / 3, (fit - per) / 2);
+    NSMutableArray<NSNumber *> *cuts = [NSMutableArray arrayWithObject:@0]; /* where each part starts */
+
+    for (NSUInteger k = 1; k < parts && k * per < count; k++) {
+        NSUInteger nominal = k * per, best = nominal, bestAt = NSUIntegerMax, bestAway = 0;
+        NSUInteger from = MAX(nominal > reach ? nominal - reach : (NSUInteger)1, cuts.lastObject.unsignedIntegerValue + 1);
+        NSUInteger to = MIN(nominal + reach, count - 1);
+        for (NSUInteger j = from; j <= to; j++) {
+            NSUInteger at = first_difference(names[j - 1], names[j]);
+            NSUInteger away = j > nominal ? j - nominal : nominal - j;
+            if (at < bestAt || (at == bestAt && away < bestAway)) {
+                bestAt = at;
+                bestAway = away;
+                best = j;
+            }
+        }
+        [cuts addObject:@(best)];
+    }
+
+    NSMutableArray<AMNode *> *result = [NSMutableArray arrayWithCapacity:cuts.count];
+    for (NSUInteger p = 0; p < cuts.count; p++) {
+        NSUInteger start = cuts[p].unsignedIntegerValue;
+        NSUInteger end = p + 1 < cuts.count ? cuts[p + 1].unsignedIntegerValue : count; /* one past its last */
+        NSString *from = start == 0 ? guide_word(names[0], 0)
+                                    : guide_word(names[start], first_difference(names[start - 1], names[start]));
+        NSString *to = end == count ? guide_word(names[count - 1], 0)
+                                    : guide_word(names[end - 1], first_difference(names[end - 1], names[end]));
+        AMNode *part = [[AMNode alloc] init];
+        part.flags = SHIM_ITEM_SUBMENU;
+        part.title = [from caseInsensitiveCompare:to] == NSOrderedSame ? from : [NSString stringWithFormat:@"%@ – %@", from, to];
+        part.shortcut = @"";
+        part.children = [[items subarrayWithRange:NSMakeRange(start, end - start)] mutableCopy];
+        [result addObject:part];
+    }
+    return result;
+}
+
 - (void)groupPluginsIn:(NSMutableArray<AMNode *> *)items under:(NSString *)title {
     if (self.pluginMakers.count == 0) {
         return;
@@ -428,6 +557,7 @@ static NSString *without_dots(NSString *title) {
     NSMutableArray<AMNode *> *rest = [self items:items without:taken];
     NSMutableArray<AMNode *> *result = [NSMutableArray array];
     NSArray<NSString *> *makers = [byMaker.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSUInteger inParts = 0; /* makers whose list is too long for one menu */
     for (NSString *maker in makers) {
         AMNode *group = [[AMNode alloc] init];
         group.flags = SHIM_ITEM_SUBMENU;
@@ -436,7 +566,10 @@ static NSString *without_dots(NSString *title) {
         [byMaker[maker] sortUsingComparator:^NSComparisonResult(AMNode *a, AMNode *b) {
           return [a.title localizedStandardCompare:b.title];
         }];
-        group.children = byMaker[maker];
+        group.children = [self inParts:byMaker[maker]];
+        if (group.children != byMaker[maker]) {
+            inParts++;
+        }
         [result addObject:group];
     }
     if (rest.count > 0) {
@@ -450,8 +583,10 @@ static NSString *without_dots(NSString *title) {
     }
     [items setArray:result];
 
-    NSString *summary = [NSString stringWithFormat:@"%@: %lu plugins sorted into %lu makers, %lu other entries left as they were", title,
-                                                   (unsigned long)found.count, (unsigned long)makers.count, (unsigned long)rest.count];
+    NSString *summary = [NSString stringWithFormat:@"%@: %lu plugins sorted into %lu makers (%lu of them in parts of at most %lu, "
+                                                   @"so no list has to scroll), %lu other entries left as they were",
+                                                   title, (unsigned long)found.count, (unsigned long)makers.count,
+                                                   (unsigned long)inParts, (unsigned long)rows_that_fit(), (unsigned long)rest.count];
     if (![summary isEqualToString:self.lastGrouping]) {
         self.lastGrouping = summary;
         mac_log(@"%@", summary);
@@ -1057,15 +1192,27 @@ static BOOL ask_native_part(NSString *command) {
     [options addItem:[self switchTitled:@"Keep Audition’s Menu Strip in Its Window as Well" file:@".keep-window-menu" tickedWhenAbsent:NO]];
     [options addItem:[NSMenuItem separatorItem]];
 
+    /*
+     * Fonts every Mac has. What is written to the file is the font's name as
+     * Windows programs know it; the launcher makes the 2004 dialog fonts
+     * stand for it. Bold is a switch of its own, so it goes with any of them.
+     */
     NSMenu *fonts = [[NSMenu alloc] initWithTitle:@"Font"];
     fonts.autoenablesItems = NO;
     fonts.delegate = self;
-    for (NSArray<NSString *> *choice in @[@[@"Modern (Lucida Grande)", @"modern"], @[@"Classic (as in 2004)", @"classic"]]) {
+    for (NSArray<NSString *> *choice in @[
+             @[@"Lucida Grande (Modern)", @"modern"], @[@"Verdana (Wider)", @"Verdana"], @[@"Geneva", @"Geneva"],
+             @[@"Trebuchet", @"Trebuchet MS"], @[@"Helvetica Neue (Lighter)", @"Helvetica Neue"],
+             @[@"DIN Alternate (Narrow, Always Bold)", @"DIN Alternate"],
+             @[@"Arial Rounded (Always Bold)", @"Arial Rounded MT Bold"], @[@"Classic (as in 2004)", @"classic"]
+         ]) {
         NSMenuItem *item = [self ownItemTitled:choice[0] action:@selector(chooseFont:)];
         item.representedObject = choice[1];
         [fonts addItem:item];
     }
-    NSMenuItem *fontItem = [[NSMenuItem alloc] initWithTitle:@"Font in Dialogs and Menus" action:NULL keyEquivalent:@""];
+    [fonts addItem:[NSMenuItem separatorItem]];
+    [fonts addItem:[self switchTitled:@"Bold" file:@".font-bold" tickedWhenAbsent:NO]];
+    NSMenuItem *fontItem = [[NSMenuItem alloc] initWithTitle:@"Font in Dialogs and Lists" action:NULL keyEquivalent:@""];
     fontItem.submenu = fonts;
     [options addItem:fontItem];
     [options addItem:[self switchTitled:@"Detailed Audio Logging" file:@".detailed-logging" tickedWhenAbsent:NO]];
@@ -1104,7 +1251,7 @@ static BOOL ask_native_part(NSString *command) {
     }
     NSString *folder = folder_from("AUDITIONM_DATA_DIR");
     NSFileManager *files = [NSFileManager defaultManager];
-    for (NSMenuItem *item in own_options.itemArray) {
+    for (NSMenuItem *item in [own_options.itemArray arrayByAddingObjectsFromArray:own_fonts.itemArray]) {
         NSString *file = objc_getAssociatedObject(item, &kSwitchFileKey);
         if (file == nil) {
             continue;
@@ -1117,10 +1264,14 @@ static BOOL ask_native_part(NSString *command) {
                                                encoding:NSUTF8StringEncoding
                                                   error:NULL];
     font = [font stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    BOOL classic = [font isEqualToString:@"classic"];
+    if (font.length == 0) {
+        font = @"modern"; /* what the launcher takes when nothing was chosen */
+    }
     for (NSMenuItem *item in own_fonts.itemArray) {
-        BOOL isClassic = [item.representedObject isEqual:@"classic"];
-        item.state = (isClassic == classic) ? NSControlStateValueOn : NSControlStateValueOff;
+        NSString *choice = item.representedObject;
+        if (choice != nil) {
+            item.state = [choice caseInsensitiveCompare:font] == NSOrderedSame ? NSControlStateValueOn : NSControlStateValueOff;
+        }
     }
     return YES;
 }

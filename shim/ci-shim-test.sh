@@ -62,6 +62,15 @@ ui() {
     return "$status"
 }
 
+# The same for several lines of AppleScript, which may loop.
+ui_script() {
+    perl -e 'alarm 240; exec @ARGV' osascript - <<EOF 2>&1
+tell application "System Events" to tell $PROC
+$1
+end tell
+EOF
+}
+
 echo "==> Rosetta"
 if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
     softwareupdate --install-rosetta --agree-to-license
@@ -69,7 +78,7 @@ fi
 
 echo "==> Stand-in program"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -static-libgcc \
-    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32 -lcomdlg32 -lshell32
+    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32 -lcomdlg32 -lshell32 -lwinmm
 
 echo "==> Windows environment"
 "$LAUNCH" --no-launch
@@ -151,6 +160,23 @@ ui "click menu item \"Mac Right-Click Menus\" of $OPTIONS" >/dev/null
 sleep 1
 test ! -e "$T/data/.classic-popup-menus"
 echo "    switching an option off and on again made and removed its file"
+
+echo "==> Font choices, and Bold as a switch of its own"
+FONTS="menu \"Font in Dialogs and Lists\" of menu item \"Font in Dialogs and Lists\" of $OPTIONS"
+echo "    $(ui "get name of every menu item of $FONTS" | cut -c1-260)"
+ui "click menu item \"Verdana (Wider)\" of $FONTS" >/dev/null
+sleep 1
+[ "$(cat "$T/data/.font-choice")" = "Verdana" ]
+ui "click menu item \"Lucida Grande (Modern)\" of $FONTS" >/dev/null
+sleep 1
+[ "$(cat "$T/data/.font-choice")" = "modern" ]
+ui "click menu item \"Bold\" of $FONTS" >/dev/null
+sleep 1
+test -f "$T/data/.font-bold"
+echo "    a font choice wrote its name, and Bold made its file (it stays for the next start, further down)"
+# This start was without Bold: a dialog font comes out at the weight the program asked for.
+grep -q '^FONT weight=400 ' "$T/app.log"
+echo "    $(grep '^FONT' "$T/app.log" | tail -n 1 | tr -d '\r')"
 
 echo "==> Item states come from the program"
 STATE="$(ui 'get enabled of menu item "Undo" of menu "Edit" of menu bar item "Edit" of menu bar 1')"
@@ -261,6 +287,12 @@ wait_for '^ARGUMENTS' "$T/app.log" 60
 grep '^ARGUMENTS' "$T/app.log" | tr -d '\r' | sed 's/^/    /'
 grep -q '^ARGUMENTS .*a file to open\.wav' "$T/app.log"
 wait_for '^LAYOUT' "$T/app.log" 60
+# Bold was switched on above: the fonts of dialogs are now asked for in bold, others are left alone.
+grep 'bolder text' "$T/logs/shim.log" | tail -n 2 | cut -c1-200 | sed 's/^/    /'
+grep -q '6 of 6 font functions watched' "$T/logs/shim.log"
+echo "    $(grep '^FONT' "$T/app.log" | tail -n 1 | tr -d '\r')"
+grep -q '^FONT weight=700 .* other_weight=400' "$T/app.log"
+rm -f "$T/data/.font-bold"
 # Told that the plugin list changed, the shim chooses the program's refresh command by itself.
 wait_for 'COMMAND id=951 source=0' "$T/app.log" 20
 echo "    Refresh Effects List was chosen for the program after its plugin list changed"
@@ -271,19 +303,53 @@ MAKERS="$(ui "get name of every menu item of $VST")"
 echo "    Effects > VST now holds: $MAKERS"
 # The two makers, then a line, then the one entry that is not a Mac plugin.
 [ "$MAKERS" = "Alpha Audio, Beta Sound, missing value, Other Plugin..." ]
-COUNT="$(ui "get count of menu items of menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST")"
-echo "    plugins under Beta Sound: $COUNT"
-[ "$COUNT" = "600" ]
+# 600 plugins of one maker would be a menu far taller than the screen, which macOS scrolls in
+# leaps. They come as parts that fit, each named after the first and the last name in it.
+ALPHA="menu \"Alpha Audio\" of menu item \"Alpha Audio\" of $VST"
+BETA="menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST"
+echo "    under Beta Sound: $(ui "get name of every menu item of $BETA" | cut -c1-330)"
+SIZES="$(ui_script "set sizes to \"\"
+set n to count of menu items of $BETA
+repeat with i from 1 to n
+    set sizes to sizes & (count of menu items of menu 1 of menu item i of $BETA) & \" \"
+end repeat
+return sizes")"
+echo "    plugins in each part: $SIZES"
+[ "$(tr ' ' '\n' <<<"$SIZES" | awk 'NF { sum += $1; if ($1 > most) most = $1 } END { print sum, (most <= 36 ? "fits" : "too long") }')" = "600 fits" ]
 # A plugin is listed under its full name, put together again from Audition's submenus.
-FIRST="$(ui "get name of menu item 1 of menu \"Alpha Audio\" of menu item \"Alpha Audio\" of $VST")"
+FIRST="$(ui "get name of menu item 1 of menu 1 of menu item 1 of $ALPHA")"
 echo "    first under Alpha Audio: $FIRST"
 [ "$FIRST" = "Tone 0001..." ]
+# The part of a maker's list that holds a given plugin.
+part_with() {
+    ui_script "set n to count of menu items of $2
+repeat with i from 1 to n
+    if exists menu item \"$1\" of menu 1 of menu item i of $2 then return name of menu item i of $2
+end repeat
+return \"\""
+}
 # "Wide" > "Mix" held plugins of both makers; each went to its own.
-ui "click menu item \"Wide Mix 0700...\" of menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST" >/dev/null
+PART="$(part_with 'Wide Mix 0700...' "$BETA")"
+echo "    Wide Mix 0700 is in the part named: $PART"
+[ -n "$PART" ]
+ui "click menu item \"Wide Mix 0700...\" of menu 1 of menu item \"$PART\" of $BETA" >/dev/null
 wait_for 'COMMAND id=1699 source=0' "$T/app.log" 15
 echo "    choosing Wide Mix 0700 under its maker sent the program its own command"
-ui "click menu item \"Wide Mix 0600...\" of menu \"Alpha Audio\" of menu item \"Alpha Audio\" of $VST" >/dev/null
+PART="$(part_with 'Wide Mix 0600...' "$ALPHA")"
+[ -n "$PART" ]
+ui "click menu item \"Wide Mix 0600...\" of menu 1 of menu item \"$PART\" of $ALPHA" >/dev/null
 wait_for 'COMMAND id=1599 source=0' "$T/app.log" 15
+# A picture of one part open, for a person to look at.
+ui 'click menu bar item "Effects" of menu bar 1' >/dev/null || true
+ui 'click menu item "VST" of menu "Effects" of menu bar item "Effects" of menu bar 1' >/dev/null || true
+ui "click menu item \"Beta Sound\" of $VST" >/dev/null || true
+ui "click menu item 2 of $BETA" >/dev/null || true
+sleep 1
+screencapture -x "$SHOTS/3b-plugin-list-in-parts.png" || true
+for _ in 1 2 3 4; do
+    perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+done
+sleep 1
 ui "click menu item \"Other Plugin...\" of $VST" >/dev/null
 wait_for 'COMMAND id=990 source=0' "$T/app.log" 15
 echo "    so did one from the same submenu under the other maker, and the entry that is no Mac plugin"
@@ -381,11 +447,41 @@ ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1'
 wait_for '^EXIT' "$T/app.log" 15
 wait "$RUN_PID" || true
 
-echo "==> For information: the running program counted as the app itself (one Dock tile?)"
-# Being tried, see name_session in the launcher. Nothing here can fail the
-# test; the picture and the lines below are for a person to judge.
+echo "==> For information: a picture of a dialog in each font choice"
+# Nothing from here on can fail the test; the pictures are for a person to judge.
 trap - ERR
 set +e
+FONT_NUMBER=0
+for choice in "modern" "modern+bold" "Verdana" "Verdana+bold" "Geneva" "Geneva+bold" "Trebuchet MS" "Trebuchet MS+bold" \
+    "Helvetica Neue" "Helvetica Neue+bold" "DIN Alternate" "Arial Rounded MT Bold" "classic" "classic+bold"; do
+    FONT_NUMBER=$((FONT_NUMBER + 1))
+    font="${choice%+bold}"
+    rm -f "$T/data/.font-bold"
+    [ "$choice" != "$font" ] && : >"$T/data/.font-bold"
+    WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1
+    "$LAUNCH" --font "$font" >/dev/null 2>&1
+    : >"$T/app.log"
+    MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=7 MENUAPP_PLUGINS=20 MENUAPP_SHOW_DIALOG=1 \
+        "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run-font.log" 2>&1 &
+    FONT_PID=$!
+    if wait_for '^DIALOG rect=' "$T/app.log" 40; then
+        sleep 1.5
+        IFS=, read -r left top right bottom <<<"$(sed -n 's/^DIALOG rect=\([0-9,-]*\).*/\1/p' "$T/app.log" | tr -d '\r' | tail -n 1)"
+        name="$(printf 'font-%02d-%s' "$FONT_NUMBER" "$(printf '%s' "$choice" | tr ' +' '--' | tr 'A-Z' 'a-z')")"
+        screencapture -x -R "$((left - 12)),$((top - 12)),$((right - left + 24)),$((bottom - top + 24))" "$SHOTS/$name.png"
+        echo "    $choice: $(grep '^FONT' "$T/app.log" | tr -d '\r' | tail -n 1)"
+    else
+        echo "    $choice: the dialog did not show"
+        tail -n 3 "$T/run-font.log" | cut -c1-160 | sed 's/^/        /'
+    fi
+    wait "$FONT_PID" 2>/dev/null
+done
+rm -f "$T/data/.font-bold"
+"$LAUNCH" --font modern >/dev/null 2>&1
+
+echo "==> For information: the running program counted as the app itself (one Dock tile?)"
+# Being tried, see name_session in the launcher. The picture and the lines
+# below are for a person to judge.
 WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1
 : >"$T/app.log"
 AUDITIONM_IDENTITY=app MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=60 MENUAPP_PLUGINS=20 \

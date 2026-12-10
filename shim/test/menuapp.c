@@ -23,6 +23,14 @@
  *                     that word ("Tone" > "0001...", "Wide" > "Mix" > "0501...")
  *   MENUAPP_OWNER_DRAWN 1 = one menu command is painted by the program, as
  *                     some programs do; its window must then keep its menu
+ *   MENUAPP_DOCUMENT  1 = a sound is "open": the title names it, with a star
+ *                     once it was changed (Edit > Change Something), and
+ *                     File > Save Copy As writes a small file saying how
+ *                     often it was changed
+ *   MENUAPP_SHOW_DIALOG 1 = two seconds after starting, show a dialog laid
+ *                     out like an effect's settings, for pictures of fonts
+ *   MENUAPP_WORK_SECONDS how long Edit > Work for a While is busy (default 8)
+ *   MENUAPP_PLAY_SECONDS how long Edit > Play for a While plays (default 8)
  *
  * Like Audition, it takes files dropped on its window.
  */
@@ -30,6 +38,7 @@
 #include <windows.h>
 
 #include <commdlg.h>
+#include <mmsystem.h>
 #include <shellapi.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -41,16 +50,23 @@
 #define ID_OPEN_SEVERAL 103
 #define ID_POPUP_RETURNS 104
 #define ID_POPUP_POSTS 105
+#define ID_SAVE_COPY 106
+#define ID_SAVE_AS 107
 #define ID_EXIT 199
 #define ID_RECENT_FIRST 201
 #define ID_UNDO 301
 #define ID_COPY 302
 #define ID_LOOP 303
+#define ID_CHANGE 304
+#define ID_WORK 305
+#define ID_PLAY 306
 #define ID_SETTINGS 401
 #define ID_ABOUT 901
 #define ID_PLUGIN_FIRST 1000
 #define TIMER_LAYOUT 1
 #define TIMER_QUIT 2
+#define TIMER_PLAY 3
+#define TIMER_DIALOG 4
 
 /* The colour the window paints itself, so the title bar test knows what to expect. */
 #define WINDOW_COLOUR RGB(0x46, 0x60, 0x74)
@@ -59,6 +75,11 @@ static HANDLE log_file = INVALID_HANDLE_VALUE;
 static BOOL dirty, looping;
 static HMENU recent_menu;
 static int recent_fills;
+static BOOL document;                /* a sound is "open" (MENUAPP_DOCUMENT) */
+static int changes;                  /* how often it was changed */
+static char last_save_dir[MAX_PATH]; /* where the last save went: the next save window starts there */
+static DWORD play_until;
+static int play_calls;
 
 static void note(const char *format, ...) {
     char line[1500];
@@ -99,6 +120,8 @@ static HMENU build_menu(int plugins) {
     AppendMenuA(file, MF_STRING, ID_NEW, "&New\tCtrl+N");
     AppendMenuA(file, MF_STRING, ID_OPEN, "&Open...\tCtrl+O");
     AppendMenuA(file, MF_STRING, ID_OPEN_SEVERAL, "Open &Several...");
+    AppendMenuA(file, MF_STRING, ID_SAVE_AS, "Save &As...\tCtrl+Shift+S");
+    AppendMenuA(file, MF_STRING, ID_SAVE_COPY, "Save Cop&y As...\tCtrl+Alt+S");
     AppendMenuA(file, MF_SEPARATOR, 0, NULL);
     AppendMenuA(file, MF_POPUP, (UINT_PTR)recent_menu, "&Recent Files");
     AppendMenuA(file, MF_SEPARATOR, 0, NULL);
@@ -111,6 +134,10 @@ static HMENU build_menu(int plugins) {
     AppendMenuA(edit, MF_SEPARATOR, 0, NULL);
     AppendMenuA(edit, MF_STRING, ID_POPUP_RETURNS, "Popup Menu (returns)");
     AppendMenuA(edit, MF_STRING, ID_POPUP_POSTS, "Popup Menu (posts)");
+    AppendMenuA(edit, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(edit, MF_STRING, ID_CHANGE, "Change &Something");
+    AppendMenuA(edit, MF_STRING, ID_WORK, "&Work for a While");
+    AppendMenuA(edit, MF_STRING, ID_PLAY, "&Play for a While");
     if (env_number("MENUAPP_OWNER_DRAWN", 0)) {
         /* A command the program paints itself: it has no text anyone else could read. */
         AppendMenuA(edit, MF_OWNERDRAW, 350, (LPCSTR)(UINT_PTR)1);
@@ -204,6 +231,249 @@ static void show_popup(HWND hwnd, BOOL returns, const POINT *where) {
     DestroyMenu(popup);
 }
 
+/* The title of a program with a sound open: its name, and a star while there are changes not saved. */
+static void show_title(HWND hwnd) {
+    if (document) {
+        SetWindowTextA(hwnd, dirty ? "Menu Test - demo take.wav*" : "Menu Test - demo take.wav");
+    }
+}
+
+/* The program's own part of its save window. An answer given in the window's place never starts it. */
+static UINT_PTR CALLBACK save_hook(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
+    (void)dialog;
+    (void)wparam;
+    (void)lparam;
+    if (message == WM_INITDIALOG) {
+        note("SAVEHOOK the program's own part of the save window was started");
+    }
+    return 0;
+}
+
+/*
+ * Save As and Save Copy As, the way a program of that time asks: the save
+ * window is given the sound's name, the folder of the last save, and a part
+ * of the program's own. What gets written says how often the sound was
+ * changed, so two copies of the same state are the same file.
+ */
+static void save_sound(HWND hwnd, BOOL copy) {
+    static char buffer[1024];
+    char text[80];
+    OPENFILENAMEA ofn;
+    HANDLE file;
+    DWORD written = 0;
+    UINT id = copy ? ID_SAVE_COPY : ID_SAVE_AS;
+
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = "Windows PCM (*.wav)\0*.wav\0Raw data (*.pcm;*.raw)\0*.pcm;*.raw\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buffer;
+    ofn.nMaxFile = sizeof(buffer);
+    ofn.lpstrInitialDir = last_save_dir[0] ? last_save_dir : NULL;
+    ofn.lpstrTitle = copy ? "Save Copy As" : "Save Waveform As";
+    ofn.lpstrDefExt = "wav";
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_ENABLEHOOK;
+    ofn.lpfnHook = save_hook;
+    lstrcpynA(buffer, document ? "demo take.wav" : "", sizeof(buffer));
+    note("SAVEASK id=%u folder=%s", id, last_save_dir);
+    if (!GetSaveFileNameA(&ofn)) {
+        note("SAVE cancelled id=%u error=%lu", id, CommDlgExtendedError());
+        return;
+    }
+    file = CreateFileA(buffer, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        note("SAVE failed id=%u error=%lu file=%s", id, GetLastError(), buffer);
+        return;
+    }
+    snprintf(text, sizeof(text), "demo take, changed %d times\n", changes);
+    WriteFile(file, text, (DWORD)strlen(text), &written, NULL);
+    CloseHandle(file);
+    note("SAVED id=%u changes=%d file=%s name_at=%u ext_at=%u type=%lu", id, changes, buffer, ofn.nFileOffset,
+         ofn.nFileExtension, ofn.nFilterIndex);
+    if (ofn.nFileOffset > 1 && ofn.nFileOffset < sizeof(last_save_dir)) {
+        memcpy(last_save_dir, buffer, ofn.nFileOffset - 1u);
+        last_save_dir[ofn.nFileOffset - 1u] = 0;
+    }
+    if (!copy) {
+        dirty = FALSE;
+        show_title(hwnd);
+    }
+}
+
+/*
+ * Busy the way a program is while it works an effect into a sound: inside a
+ * command, with a loop of its own that keeps its windows alive. Whatever
+ * arrives meanwhile is handled in the middle of the work.
+ */
+static void work_for_a_while(void) {
+    DWORD until = GetTickCount() + (DWORD)env_number("MENUAPP_WORK_SECONDS", 8) * 1000;
+    MSG msg;
+
+    note("WORK begins");
+    while ((LONG)(until - GetTickCount()) > 0) {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                PostQuitMessage((int)msg.wParam);
+                note("WORK cut short");
+                return;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        Sleep(5);
+    }
+    note("WORK ends");
+}
+
+/*
+ * What playing and recording look like from outside: a block of sound handed
+ * to Windows every fifth of a second. No sound device is opened (a test Mac
+ * may have none); Windows turns the blocks down, which is noted once.
+ */
+static void play_a_block(HWND hwnd) {
+    static WAVEHDR block;
+    static char sound[64];
+    UINT out, in;
+
+    if ((LONG)(play_until - GetTickCount()) <= 0) {
+        KillTimer(hwnd, TIMER_PLAY);
+        note("PLAY ends after %d blocks", play_calls);
+        return;
+    }
+    block.lpData = sound;
+    block.dwBufferLength = sizeof(sound);
+    block.dwFlags = WHDR_PREPARED;
+    out = waveOutWrite(NULL, &block, sizeof(block));
+    in = waveInAddBuffer(NULL, &block, sizeof(block));
+    if (play_calls++ == 0) {
+        note("PLAY begins: Windows answered %u to a block to play and %u to a block to record into", out, in);
+    }
+}
+
+/* A font asked for the way a dialog of 2004 asks, and what came of it. */
+static void note_font(HWND hwnd) {
+    HFONT font = CreateFontA(-11, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "MS Sans Serif");
+    HFONT other = CreateFontA(-11, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Courier New");
+    LOGFONTA made, made_other;
+    HDC dc = GetDC(hwnd);
+    HGDIOBJ before;
+    SIZE size = {0, 0};
+    char face[64] = "";
+
+    memset(&made, 0, sizeof(made));
+    memset(&made_other, 0, sizeof(made_other));
+    GetObjectA(font, sizeof(made), &made);
+    GetObjectA(other, sizeof(made_other), &made_other);
+    before = SelectObject(dc, font);
+    GetTextExtentPoint32A(dc, "Amplification 0123456789", 24, &size);
+    GetTextFaceA(dc, sizeof(face), face);
+    SelectObject(dc, before);
+    ReleaseDC(hwnd, dc);
+    note("FONT weight=%ld width=%ld drawn_with=%s other_weight=%ld", made.lfWeight, size.cx, face, made_other.lfWeight);
+    DeleteObject(font);
+    DeleteObject(other);
+}
+
+/* ---- a dialog laid out like an effect's settings, for pictures of fonts ---- */
+
+static WORD *put_text(WORD *at, const char *text) {
+    while (*text) {
+        *at++ = (WORD)(unsigned char)*text++;
+    }
+    *at++ = 0;
+    return at;
+}
+
+/* kind: 0x80 button, 0x81 edit field, 0x82 text, 0x83 list */
+static WORD *put_control(WORD *at, WORD kind, DWORD style, int x, int y, int w, int h, WORD id, const char *text) {
+    DLGITEMTEMPLATE *item;
+
+    at = (WORD *)(((UINT_PTR)at + 3) & ~(UINT_PTR)3);
+    item = (DLGITEMTEMPLATE *)at;
+    item->style = style | WS_CHILD | WS_VISIBLE;
+    item->dwExtendedStyle = 0;
+    item->x = (short)x;
+    item->y = (short)y;
+    item->cx = (short)w;
+    item->cy = (short)h;
+    item->id = id;
+    at = (WORD *)(item + 1);
+    *at++ = 0xFFFF;
+    *at++ = kind;
+    at = put_text(at, text);
+    *at++ = 0;
+    return at;
+}
+
+static INT_PTR CALLBACK dialog_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
+    (void)lparam;
+    if (message == WM_INITDIALOG) {
+        static const char *const presets[] = {"3dB Boost", "6dB Cut", "Center Wedge", "Fade In Left", "Pan Hard Right"};
+        int i;
+        for (i = 0; i < 5; i++) {
+            SendDlgItemMessageA(dialog, 20, LB_ADDSTRING, 0, (LPARAM)presets[i]);
+        }
+        SendDlgItemMessageA(dialog, 20, LB_SETCURSEL, 1, 0);
+        CheckDlgButton(dialog, 21, BST_CHECKED);
+        CheckDlgButton(dialog, 23, BST_CHECKED);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL)) {
+        DestroyWindow(dialog);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void show_dialog(HWND hwnd) {
+    static WORD memory[1024];
+    DLGTEMPLATE *header = (DLGTEMPLATE *)memory;
+    WORD *at;
+    HWND dialog;
+    RECT rect;
+
+    memset(memory, 0, sizeof(memory));
+    header->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_SETFONT | DS_MODALFRAME;
+    header->cdit = 15;
+    header->cx = 260;
+    header->cy = 150;
+    at = (WORD *)(header + 1);
+    *at++ = 0; /* no menu */
+    *at++ = 0; /* the usual kind of dialog */
+    at = put_text(at, "Amplify");
+    *at++ = 8; /* point size, then the font: what a program of 2004 asks for */
+    at = put_text(at, "MS Sans Serif");
+
+    at = put_control(at, 0x80, BS_GROUPBOX, 6, 4, 162, 66, 10, "Constant Amplification");
+    at = put_control(at, 0x82, SS_LEFT, 14, 20, 60, 9, 11, "Amplification");
+    at = put_control(at, 0x82, SS_LEFT, 14, 36, 20, 9, 12, "Left");
+    at = put_control(at, 0x81, ES_AUTOHSCROLL | WS_BORDER, 100, 34, 36, 12, 13, "3.52");
+    at = put_control(at, 0x82, SS_LEFT, 140, 36, 14, 9, 14, "dB");
+    at = put_control(at, 0x82, SS_LEFT, 14, 52, 20, 9, 15, "Right");
+    at = put_control(at, 0x81, ES_AUTOHSCROLL | WS_BORDER, 100, 50, 36, 12, 16, "-1.5");
+    at = put_control(at, 0x82, SS_LEFT, 140, 52, 14, 9, 17, "dB");
+    at = put_control(at, 0x82, SS_LEFT, 176, 6, 40, 9, 18, "Presets");
+    at = put_control(at, 0x83, LBS_NOTIFY | WS_BORDER | WS_VSCROLL, 176, 17, 78, 56, 20, "");
+    at = put_control(at, 0x80, BS_AUTOCHECKBOX, 6, 78, 120, 10, 21, "Lock Left/Right");
+    at = put_control(at, 0x80, BS_AUTORADIOBUTTON, 6, 92, 110, 10, 22, "Linear Fades");
+    at = put_control(at, 0x80, BS_AUTORADIOBUTTON, 6, 104, 110, 10, 23, "Logarithmic Fades");
+    at = put_control(at, 0x80, BS_DEFPUSHBUTTON, 148, 130, 50, 14, IDOK, "OK");
+    at = put_control(at, 0x80, BS_PUSHBUTTON, 204, 130, 50, 14, IDCANCEL, "Cancel");
+    (void)at;
+
+    dialog = CreateDialogIndirectParamA(GetModuleHandleA(NULL), header, hwnd, dialog_proc, 0);
+    if (dialog == NULL) {
+        note("DIALOG failed error=%lu", GetLastError());
+        return;
+    }
+    SetWindowPos(dialog, HWND_TOP, 220, 220, 0, 0, SWP_NOSIZE);
+    ShowWindow(dialog, SW_SHOW);
+    UpdateWindow(dialog);
+    GetWindowRect(dialog, &rect);
+    note("DIALOG rect=%ld,%ld,%ld,%ld", rect.left, rect.top, rect.right, rect.bottom);
+}
+
 /* Asks Windows for a file to open, the way a program of that time does, and notes the answer. */
 static void choose_files(HWND hwnd, BOOL several) {
     static char buffer[4096];
@@ -267,6 +537,19 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
                 show_popup(hwnd, id == ID_POPUP_RETURNS, NULL);
             } else if (id == ID_NEW) {
                 dirty = TRUE;
+                show_title(hwnd);
+            } else if (id == ID_CHANGE) {
+                changes++;
+                dirty = TRUE;
+                show_title(hwnd);
+            } else if (id == ID_SAVE_AS || id == ID_SAVE_COPY) {
+                save_sound(hwnd, id == ID_SAVE_COPY);
+            } else if (id == ID_WORK) {
+                work_for_a_while();
+            } else if (id == ID_PLAY) {
+                play_until = GetTickCount() + (DWORD)env_number("MENUAPP_PLAY_SECONDS", 8) * 1000;
+                play_calls = 0;
+                SetTimer(hwnd, TIMER_PLAY, 200, NULL);
             } else if (id == ID_LOOP) {
                 looping = !looping;
             } else if (id == ID_EXIT) {
@@ -296,7 +579,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         case WM_TIMER:
             if (wparam == TIMER_LAYOUT) {
                 KillTimer(hwnd, TIMER_LAYOUT);
+                note_font(hwnd);
                 note_layout(hwnd);
+            } else if (wparam == TIMER_PLAY) {
+                play_a_block(hwnd);
+            } else if (wparam == TIMER_DIALOG) {
+                KillTimer(hwnd, TIMER_DIALOG);
+                show_dialog(hwnd);
             } else if (wparam == TIMER_QUIT) {
                 note("TIMEOUT");
                 DestroyWindow(hwnd);
@@ -360,6 +649,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         return 1;
     }
     DragAcceptFiles(hwnd, TRUE);
+    document = env_number("MENUAPP_DOCUMENT", 0) != 0;
+    show_title(hwnd);
+    if (env_number("MENUAPP_SHOW_DIALOG", 0)) {
+        SetTimer(hwnd, TIMER_DIALOG, 2000, NULL);
+    }
     note("START");
     note("ARGUMENTS %s", command_line);
     SetTimer(hwnd, TIMER_LAYOUT, 3000, NULL);
