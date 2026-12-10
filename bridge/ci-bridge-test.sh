@@ -55,6 +55,9 @@ export AUDITION15_DATA_DIR="$OUT/data"
 export AUDITION15_LOG_DIR="$OUT/logs"
 export AUBRIDGE_PORT="$PORT"
 export WINEDEBUG=-all
+# What the stand-in itself notes down (times, what the host set, trouble).
+: >"$OUT/stand-in.log"
+export AUBRIDGE_LOG="$(to_z "$OUT/stand-in.log")"
 set +e
 RESULT="$("$LAUNCH" --wine "$(to_z "$OUT/test_host.exe")" "$(to_z "$OUT/AULowpass.dll")")"
 STATUS=$?
@@ -67,6 +70,49 @@ if [ "$STATUS" -ne 0 ] || ! grep -q '^BRIDGE_OK$' <<<"$RESULT"; then
     echo "Bridge test FAILED (exit $STATUS)"
     exit 1
 fi
+# The SPEED lines above must come from the shared memory.
+grep -q 'sound goes through shared memory' "$OUT/stand-in.log"
+
+echo "==> The same with sound over the connection alone (for when shared memory cannot be used)"
+set +e
+PLAIN="$(AUBRIDGE_NO_SHARED=1 "$LAUNCH" --wine "$(to_z "$OUT/test_host.exe")" "$(to_z "$OUT/AULowpass.dll")")"
+STATUS=$?
+set -e
+PLAIN="$(printf '%s' "$PLAIN" | tr -d '\r')"
+printf '%s\n' "$PLAIN" | grep -E 'SPEED|gain|BRIDGE_|FAIL' | sed 's/^/    /'
+if [ "$STATUS" -ne 0 ] || ! grep -q '^BRIDGE_OK$' <<<"$PLAIN"; then
+    echo "Bridge test over the connection alone FAILED (exit $STATUS)"
+    exit 1
+fi
+
+echo "==> A plugin that stops answering does not hang its host"
+# A helper whose tenth block of every connection gets no answer for a minute.
+# The stand-in's time limit is shortened so the test need not wait twenty seconds.
+"$OUT/aubridge-host" --port "$((PORT + 1))" --test-stall 10 >"$OUT/helper-stall.log" 2>&1 &
+STALLER=$!
+for _ in $(seq 1 50); do
+    grep -q LISTENING "$OUT/helper-stall.log" 2>/dev/null && break
+    sleep 0.2
+done
+for way in 0 1; do
+    set +e
+    HELD="$(AUBRIDGE_PORT="$((PORT + 1))" AUBRIDGE_WAIT_MS=1500 AUBRIDGE_NO_MESSAGE=1 AUBRIDGE_NO_SHARED="$way" \
+        "$LAUNCH" --wine "$(to_z "$OUT/test_host.exe")" "$(to_z "$OUT/AULowpass.dll")" stall)"
+    STATUS=$?
+    set -e
+    HELD="$(printf '%s' "$HELD" | tr -d '\r')"
+    echo "    sound $([ "$way" = 0 ] && echo 'through shared memory' || echo 'over the connection'):"
+    printf '%s\n' "$HELD" | sed 's/^/      /'
+    if [ "$STATUS" -ne 0 ] || ! grep -q '^STALL_OK$' <<<"$HELD"; then
+        echo "The host was held up by a plugin that stopped answering (exit $STATUS)"
+        kill "$STALLER" 2>/dev/null || true
+        exit 1
+    fi
+done
+kill "$STALLER" 2>/dev/null || true
+wait "$STALLER" 2>/dev/null || true
+echo "--- what the stand-in noted ---"
+cut -c1-200 "$OUT/stand-in.log" | sed 's/^/    /'
 
 echo "==> The app's own stand-ins (made by the launcher, connecting on first use)"
 kill "$HELPER" 2>/dev/null || true

@@ -107,6 +107,37 @@ static void speed(AEffect *fx, double rate) {
     fx->dispatcher(fx, FX_SET_BLOCK_SIZE, 0, BLOCK, NULL, 0);
 }
 
+/*
+ * A plugin that stops answering must not hang its host. The helper is started
+ * so that one block never gets its answer in time; the stand-in has to give up
+ * after its time limit and let the sound through unchanged from then on.
+ */
+static int stall_test(AEffect *fx) {
+    static float in[MAX_CH][BLOCK], out[MAX_CH][BLOCK];
+    float *ins[MAX_CH], *outs[MAX_CH];
+    DWORD began = GetTickCount(), took;
+    int ch, i, block, unchanged;
+
+    for (ch = 0; ch < MAX_CH; ch++) {
+        ins[ch] = in[ch];
+        outs[ch] = out[ch];
+        for (i = 0; i < BLOCK; i++) in[ch][i] = (float)(0.4 * sin(i * 0.9)); /* high enough for the filter to change it */
+    }
+    fx->dispatcher(fx, FX_MAINS_CHANGED, 0, 1, NULL, 0);
+    for (block = 0; block < 40; block++) {
+        for (ch = 0; ch < MAX_CH; ch++) memset(out[ch], 0, sizeof(out[ch]));
+        fx->processReplacing(fx, ins, outs, BLOCK);
+        if (block == 2 && memcmp(in[0], out[0], sizeof(in[0])) == 0)
+            printf("stall: note: the third block came back unchanged; was the plugin connected?\n");
+    }
+    took = GetTickCount() - began;
+    unchanged = memcmp(in[0], out[0], sizeof(in[0])) == 0;
+    fx->dispatcher(fx, FX_MAINS_CHANGED, 0, 0, NULL, 0);
+    printf("stall: 40 blocks took %lu ms; the last one came back %s\n", (unsigned long)took,
+           unchanged ? "unchanged, as it should once the plugin is given up on" : "changed");
+    return unchanged && took < 20000;
+}
+
 /* A pretend host dialog that just counts which of its buttons get pressed. */
 static int g_okClicks, g_cancelClicks, g_previewClicks;
 
@@ -174,6 +205,13 @@ int main(int argc, char **argv) {
     fx->dispatcher(fx, FX_OPEN, 0, 0, NULL, 0);
     fx->dispatcher(fx, FX_SET_SAMPLE_RATE, 0, 0, NULL, (float)rate);
     fx->dispatcher(fx, FX_SET_BLOCK_SIZE, 0, BLOCK, NULL, 0);
+
+    if (argc > 2 && !strcmp(argv[2], "stall")) {
+        int held = stall_test(fx);
+        fx->dispatcher(fx, FX_CLOSE, 0, 0, NULL, 0);
+        printf(held ? "STALL_OK\n" : "STALL_FAILED\n");
+        return held ? 0 : 1;
+    }
 
     text[0] = 0;
     fx->dispatcher(fx, FX_GET_EFFECT_NAME, 0, 0, text, 0);

@@ -17,15 +17,21 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../protocol.h"
@@ -55,7 +61,53 @@ typedef struct {
     void *bar;                /* retained BarController for the buttons under it, or NULL */
     atomic_int pendingAction; /* an AUBR_ACT_* waiting to be fetched by the stand-in */
     BOOL previewing;          /* what the host last said about its preview */
+    /* How the current run of audio blocks is going, for the log and the "working" notice. */
+    uint64_t runBlocks, runFrames, runRenderNs, runStartNs, runLastNs, runMaxNs, runNoticeNs;
+    UInt32 runBlockFrames;
+    BOOL runMixedSizes;
+    BOOL runNoticed;
+    UInt32 renderFailures;
+    /* Sound through shared memory (see protocol.h). */
+    AubrShared *shared;
+    size_t sharedBytes;
+    uint32_t sharedHandled; /* the last requestSeq answered */
+    uint64_t sharedLastNs;  /* when a block last came that way */
+    uint64_t sharedBlocks;
+    char sharedPath[252];   /* the file, until both sides have it open */
+    UInt32 testBlocks;      /* blocks seen, for --test-stall */
 } Conn;
+
+/* ------------------------------------------------------------------ */
+/* The log, and time                                                   */
+/* ------------------------------------------------------------------ */
+
+/* One line for the log, with the time of day in front. */
+static void hlog(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void hlog(const char *format, ...) {
+    char line[700];
+    struct timeval now;
+    struct tm parts;
+    va_list args;
+
+    gettimeofday(&now, NULL);
+    localtime_r(&now.tv_sec, &parts);
+    int used = snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d ", parts.tm_hour, parts.tm_min, parts.tm_sec,
+                        (int)(now.tv_usec / 1000));
+    va_start(args, format);
+    vsnprintf(line + used, sizeof(line) - (size_t)used - 1, format, args);
+    va_end(args);
+    size_t length = strlen(line);
+    if (length == 0 || line[length - 1] != '\n') line[length++] = '\n';
+    if (write(STDERR_FILENO, line, length) < 0) return;
+}
+
+static uint64_t now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static double ms_since(uint64_t start) {
+    return (double)(now_ns() - start) / 1e6;
+}
 
 /* Height of the strip of buttons under the plugin's interface. */
 #define BAR_HEIGHT 44
@@ -100,6 +152,171 @@ typedef struct {
 
 /* YES once the main thread runs an application event loop (serving mode). */
 static BOOL g_gui;
+
+/* Automated tests only (--test-stall N): each connection's Nth block never gets an answer in time. */
+static UInt32 g_testStall;
+
+/* ------------------------------------------------------------------ */
+/* Work that belongs on the main thread, and a watch on that thread    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Plugins expect to be made, set up, asked for their settings and taken apart
+ * on the main thread, where their interface lives; many deadlock or crash
+ * otherwise, each in its own way. Only the audio itself runs on a connection's
+ * thread. What the main thread is doing for a connection is noted here, so a
+ * plugin that never comes back from it can be named in the log.
+ */
+static _Atomic(const char *) g_mainJob;   /* what the main thread is doing for a connection, or NULL */
+static _Atomic(uint64_t) g_mainJobStart;  /* when it started */
+static _Atomic(uint32_t) g_mainJobLimit;  /* seconds it may take */
+static _Atomic(uint64_t) g_mainBeat;      /* when the main thread last showed it is alive */
+static char g_mainJobFor[64];             /* the plugin it is for (written on the main thread only) */
+
+/* Longest a plugin may hold the main thread when it is not inside one of the jobs below. */
+#define MAIN_SILENCE_LIMIT 45
+
+static void on_main(const char *job, const char *plugin, uint32_t limitSeconds, dispatch_block_t block) {
+    if (!g_gui || pthread_main_np()) {
+        block();
+        return;
+    }
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      strlcpy(g_mainJobFor, plugin ? plugin : "", sizeof(g_mainJobFor));
+      atomic_store(&g_mainJobLimit, limitSeconds);
+      atomic_store(&g_mainJobStart, now_ns());
+      atomic_store(&g_mainJob, job);
+      block();
+      atomic_store(&g_mainJob, NULL);
+      atomic_store(&g_mainBeat, now_ns());
+    });
+}
+
+/*
+ * If a plugin holds the main thread for good, no plugin window can open or
+ * close any more and every stand-in waits on this helper. Better to end and be
+ * started again (the launcher does that): the stand-ins notice, say so, and
+ * the next plugin opened works. A plugin showing a question of its own (a
+ * licence window, say) keeps the main thread turning and is left alone.
+ */
+static void *watch_main_thread(void *unused) {
+    (void)unused;
+    for (;;) {
+        sleep(1);
+        uint64_t now = now_ns();
+        const char *job = atomic_load(&g_mainJob);
+        if (job != NULL) {
+            uint64_t held = (now - atomic_load(&g_mainJobStart)) / 1000000000ull;
+            if (held > atomic_load(&g_mainJobLimit)) {
+                hlog("stuck: \"%s\" has not finished after %llu seconds (%s). Ending so the launcher can start a fresh helper.",
+                     job, (unsigned long long)held, g_mainJobFor);
+                _exit(75);
+            }
+        } else if (atomic_load(&g_mainBeat) != 0 && (now - atomic_load(&g_mainBeat)) / 1000000000ull > MAIN_SILENCE_LIMIT) {
+            hlog("stuck: the main thread has not turned for %d seconds; a plugin's window is holding it. "
+                 "Ending so the launcher can start a fresh helper.",
+                 MAIN_SILENCE_LIMIT);
+            _exit(75);
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* A small "working" notice while sound is processed in one go         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Applying an effect to a stretch of sound takes as long as the plugin needs,
+ * and Audition cannot draw anything meanwhile. This says what is going on.
+ * It shows only when sound is going through clearly faster than it would
+ * play, so never during playback or a preview. Main thread only, except the
+ * two atomics.
+ */
+static BOOL g_noticeWanted = YES;
+static NSPanel *g_notice;
+static NSTextField *g_noticeText;
+static NSTimer *g_noticeTimer;
+static _Atomic(uint64_t) g_noticeLastBlock;
+static _Atomic(int) g_noticeUp;
+
+static void notice_hide(void) {
+    atomic_store(&g_noticeUp, 0);
+    [g_noticeTimer invalidate];
+    g_noticeTimer = nil;
+    [g_notice orderOut:nil];
+}
+
+static void notice_show(NSString *text) {
+    if (!g_notice) {
+        NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 420, 64)
+                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskUtilityWindow |
+                                                              NSWindowStyleMaskHUDWindow |
+                                                              NSWindowStyleMaskNonactivatingPanel
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:YES];
+        panel.releasedWhenClosed = NO;
+        panel.level = NSFloatingWindowLevel;
+        panel.hidesOnDeactivate = NO;
+        panel.title = @"AuditionM";
+        NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18, 22, 20, 20)];
+        spinner.style = NSProgressIndicatorStyleSpinning;
+        spinner.indeterminate = YES;
+        spinner.controlSize = NSControlSizeSmall;
+        spinner.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        [spinner startAnimation:nil];
+        NSTextField *label = [NSTextField labelWithString:@""];
+        label.frame = NSMakeRect(50, 14, 356, 36);
+        label.textColor = [NSColor whiteColor];
+        label.font = [NSFont systemFontOfSize:12];
+        label.maximumNumberOfLines = 2;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        [panel.contentView addSubview:spinner];
+        [panel.contentView addSubview:label];
+        g_notice = panel;
+        g_noticeText = label;
+    }
+    g_noticeText.stringValue = text;
+    if (!g_notice.visible) {
+        NSRect screen = NSScreen.mainScreen.visibleFrame;
+        NSRect frame = g_notice.frame;
+        [g_notice setFrameOrigin:NSMakePoint(NSMidX(screen) - frame.size.width / 2,
+                                             NSMaxY(screen) - frame.size.height - screen.size.height * 0.18)];
+        [g_notice orderFrontRegardless];
+    }
+    atomic_store(&g_noticeUp, 1);
+    if (!g_noticeTimer) {
+        /* Take it away again by itself once no sound has gone through for a moment. */
+        g_noticeTimer = [NSTimer timerWithTimeInterval:0.25
+                                               repeats:YES
+                                                 block:^(NSTimer *timer) {
+                                                   (void)timer;
+                                                   if (now_ns() - atomic_load(&g_noticeLastBlock) > 700000000ull) notice_hide();
+                                                 }];
+        [[NSRunLoop mainRunLoop] addTimer:g_noticeTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
+/* Called on a connection's thread after each block of a run. */
+static void notice_after_block(Conn *c, uint64_t now) {
+    if (!g_gui || !g_noticeWanted || c->sampleRate <= 0) return;
+    double wall = (double)(now - c->runStartNs) / 1e9;
+    double sound = (double)c->runFrames / c->sampleRate;
+    if (!c->runNoticed) {
+        /* Clearly faster than it would play, and already taking a while. */
+        if (wall < 0.6 || sound < wall * 2.0) return;
+        c->runNoticed = YES;
+        c->runNoticeNs = 0;
+    }
+    atomic_store(&g_noticeLastBlock, now);
+    if (now - c->runNoticeNs < 200000000ull && atomic_load(&g_noticeUp)) return;
+    c->runNoticeNs = now;
+    NSString *name = [NSString stringWithUTF8String:c->name[0] ? c->name : "the plugin"] ?: @"the plugin";
+    NSString *text = [NSString stringWithFormat:@"Applying %@\n%.0f seconds of sound done", name, sound];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      notice_show(text);
+    });
+}
 
 /* ------------------------------------------------------------------ */
 /* Socket helpers                                                      */
@@ -304,7 +521,8 @@ static void render_block(Conn *c, UInt32 frames, UInt32 outputs) {
         c->sliceOffset = done;
         OSStatus st = AudioUnitRender(c->unit, &flags, &when, 0, slice, &abl.list);
         if (st != noErr) {
-            fprintf(stderr, "render failed: %d\n", (int)st);
+            if (c->renderFailures++ == 0)
+                hlog("%s could not process a block (error %d); its sound is passed through unchanged", c->name, (int)st);
             failed = YES;
             break;
         }
@@ -383,10 +601,9 @@ static NSSize natural_size(NSView *view, const char *when) {
     NSRect contents = NSZeroRect;
     for (NSView *child in view.subviews) contents = NSUnionRect(contents, child.frame);
 
-    fprintf(stderr,
-            "plugin window (%s): %s frame %.0fx%.0f bounds %.0fx%.0f fitting %.0fx%.0f intrinsic %.0fx%.0f, "
-            "%lu children spanning %.0fx%.0f, flipped %d\n",
-            when, NSStringFromClass([view class]).UTF8String, size.width, size.height, view.bounds.size.width,
+    hlog("plugin window (%s): %s frame %.0fx%.0f bounds %.0fx%.0f fitting %.0fx%.0f intrinsic %.0fx%.0f, "
+         "%lu children spanning %.0fx%.0f, flipped %d",
+         when, NSStringFromClass([view class]).UTF8String, size.width, size.height, view.bounds.size.width,
             view.bounds.size.height, fitting.width, fitting.height, intrinsic.width, intrinsic.height,
             (unsigned long)view.subviews.count, NSMaxX(contents), NSMaxY(contents), (int)view.isFlipped);
 
@@ -458,7 +675,7 @@ static BarController *make_bar(Conn *c, NSView *container) {
 static BOOL show_editor(Conn *c) {
     if (!g_gui || !c->unit) return NO;
     __block BOOL shown = NO;
-    dispatch_sync(dispatch_get_main_queue(), ^{
+    on_main("opening a plugin's window", c->name, 120, ^{
       @autoreleasepool {
           NSWindow *window = (__bridge NSWindow *)c->window;
           if (!window) {
@@ -518,32 +735,35 @@ static BOOL show_editor(Conn *c) {
     return shown;
 }
 
-/* Hides the window, or with destroy=YES closes it for good (before the unit goes). */
-static void hide_editor(Conn *c, BOOL destroy) {
+/* Hides the window, or with destroy=YES closes it for good (before the unit goes). Main thread only. */
+static void hide_editor_now(Conn *c, BOOL destroy) {
     void *ref = c->window;
-    void *barRef = destroy ? c->bar : NULL;
     if (!ref) return;
-    if (destroy) {
-        c->window = NULL;
-        c->bar = NULL;
+    @autoreleasepool {
+        if (destroy) {
+            void *barRef = c->bar;
+            c->window = NULL;
+            c->bar = NULL;
+            NSWindow *window = (__bridge_transfer NSWindow *)ref;
+            window.delegate = nil;
+            if (barRef) {
+                /* The buttons must stop pointing at a connection that is going away. */
+                BarController *bar = (__bridge_transfer BarController *)barRef;
+                bar.conn = NULL;
+            }
+            [window orderOut:nil];
+            window.contentView = nil;
+            [window close];
+        } else {
+            [(__bridge NSWindow *)ref orderOut:nil];
+        }
     }
-    dispatch_sync(dispatch_get_main_queue(), ^{
-      @autoreleasepool {
-          if (destroy) {
-              NSWindow *window = (__bridge_transfer NSWindow *)ref;
-              window.delegate = nil;
-              if (barRef) {
-                  /* The buttons must stop pointing at a connection that is going away. */
-                  BarController *bar = (__bridge_transfer BarController *)barRef;
-                  bar.conn = NULL;
-              }
-              [window orderOut:nil];
-              window.contentView = nil;
-              [window close];
-          } else {
-              [(__bridge NSWindow *)ref orderOut:nil];
-          }
-      }
+}
+
+static void hide_editor(Conn *c, BOOL destroy) {
+    if (!c->window) return;
+    on_main("closing a plugin's window", c->name, 30, ^{
+      hide_editor_now(c, destroy);
     });
 }
 
@@ -551,8 +771,9 @@ static void hide_editor(Conn *c, BOOL destroy) {
 /* One connection                                                      */
 /* ------------------------------------------------------------------ */
 
-static void close_unit(Conn *c) {
-    hide_editor(c, YES); /* the interface must go before the unit it belongs to */
+/* Main thread only. */
+static void close_unit_now(Conn *c) {
+    hide_editor_now(c, YES); /* the interface must go before the unit it belongs to */
     if (c->unit) {
         if (c->initialized) AudioUnitUninitialize(c->unit);
         AudioComponentInstanceDispose(c->unit);
@@ -564,15 +785,241 @@ static void close_unit(Conn *c) {
     c->paramCount = 0;
 }
 
+static void close_unit(Conn *c) {
+    if (!c->unit && !c->window) return;
+    uint64_t began = now_ns();
+    on_main("closing a plugin", c->name, 30, ^{
+      close_unit_now(c);
+    });
+    if (ms_since(began) > 150) hlog("slow: closing %s took %.0f ms", c->name, ms_since(began));
+}
+
+/* Sends several pieces in one go. */
+static int write_parts(int fd, struct iovec *parts, int count) {
+    while (count > 0) {
+        ssize_t n = writev(fd, parts, count);
+        if (n <= 0) return 0;
+        while (count > 0 && (size_t)n >= parts->iov_len) {
+            n -= (ssize_t)parts->iov_len;
+            parts++;
+            count--;
+        }
+        if (count > 0 && n > 0) {
+            parts->iov_base = (char *)parts->iov_base + n;
+            parts->iov_len -= (size_t)n;
+        }
+    }
+    return 1;
+}
+
+/* How the helper watches the shared memory for the next block. */
+#define SHARED_SPIN_NS 300000ull     /* look without pause this long after a block, */
+#define SHARED_WATCH_NS 30000000ull  /* then every tenth of a millisecond this long, */
+                                     /* then go back to waiting on the connection */
+
+static inline void relax(void) {
+#if defined(__arm64__) || defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#else
+    __asm__ __volatile__("pause");
+#endif
+}
+
+static void drop_shared(Conn *c) {
+    if (c->shared) munmap(c->shared, c->sharedBytes);
+    c->shared = NULL;
+    c->sharedBytes = 0;
+    if (c->sharedPath[0]) unlink(c->sharedPath);
+    c->sharedPath[0] = 0;
+}
+
+/* Is there something to read on the connection, or has it closed? */
+static BOOL connection_calls(int fd) {
+    char probe;
+    ssize_t n = recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+/*
+ * Waits for the next thing to do. Returns 2 when a block is waiting in the
+ * shared memory, 1 when the connection has (or will have) a request to read.
+ */
+static int wait_next(Conn *c) {
+    AubrShared *s = c->shared;
+    _Atomic(uint32_t) *request, *awake;
+    unsigned spins = 0;
+
+    if (!s) return 1;
+    request = (_Atomic(uint32_t) *)&s->requestSeq;
+    awake = (_Atomic(uint32_t) *)&s->helperAwake;
+    if (atomic_load(awake) == 0) {
+        /* Waiting on the connection; a block that came in between is not missed. */
+        return atomic_load(request) != c->sharedHandled ? 2 : 1;
+    }
+    for (;;) {
+        if (atomic_load(request) != c->sharedHandled) return 2;
+        uint64_t idle = now_ns() - c->sharedLastNs;
+        if (idle > SHARED_WATCH_NS) {
+            /* Say so first, then look once more: the stand-in looks at this
+               flag right after raising requestSeq, so one of us sees the other. */
+            atomic_store(awake, 0);
+            if (atomic_load(request) != c->sharedHandled) {
+                atomic_store(awake, 1);
+                return 2;
+            }
+            return 1;
+        }
+        if (idle < SHARED_SPIN_NS) {
+            if ((++spins & 255) == 0 && connection_calls(c->fd)) return 1;
+            relax();
+        } else {
+            if (connection_calls(c->fd)) return 1;
+            usleep(100);
+        }
+    }
+}
+
+static void end_run(Conn *c);
+
+/* Runs the block in c->in through the plugin into c->out, and keeps count for the log. */
+static void run_block(Conn *c, UInt32 frames, UInt32 nin, UInt32 nout) {
+    uint64_t began = now_ns();
+
+    if (g_testStall && ++c->testBlocks == g_testStall) {
+        hlog("test: not answering block %u for a minute", (unsigned)g_testStall);
+        sleep(60);
+    }
+    c->blockInputs = nin;
+    /* After a pause, what went before was a run of its own. */
+    if (c->runBlocks && began - c->runLastNs > 1000000000ull) end_run(c);
+    if (c->runBlocks == 0) {
+        c->runStartNs = began;
+        c->runBlockFrames = frames;
+    } else if (frames != c->runBlockFrames) {
+        c->runMixedSizes = YES;
+    }
+    if (c->unit) {
+        render_block(c, frames, nout);
+    } else {
+        for (UInt32 i = 0; i < nout; i++) {
+            if (nin)
+                memcpy(c->out[i], c->in[i < nin ? i : nin - 1], frames * sizeof(float));
+            else
+                memset(c->out[i], 0, frames * sizeof(float));
+        }
+    }
+    uint64_t ended = now_ns();
+    c->runBlocks++;
+    c->runFrames += frames;
+    c->runRenderNs += ended - began;
+    if (ended - began > c->runMaxNs) c->runMaxNs = ended - began;
+    c->runLastNs = ended;
+    notice_after_block(c, ended);
+}
+
+/* Answers the block that is waiting in the shared memory. */
+static void shared_block(Conn *c) {
+    AubrShared *s = c->shared;
+    uint32_t seq = atomic_load((_Atomic(uint32_t) *)&s->requestSeq);
+    UInt32 frames = s->frames, nin = s->inputs, nout = s->outputs;
+    float *in = (float *)(s + 1);
+    float *out = in + (size_t)s->channels * s->capacity;
+    uint32_t status = 0;
+
+    if (frames == 0 || frames > s->capacity || nin > s->channels || nout > s->channels || nin > MAX_CHANNELS ||
+        nout > MAX_CHANNELS || !ensure_capacity(c, frames)) {
+        status = 7;
+    } else {
+        for (UInt32 i = 0; i < nin; i++) memcpy(c->in[i], in + (size_t)i * s->capacity, frames * sizeof(float));
+        run_block(c, frames, nin, nout);
+        for (UInt32 i = 0; i < nout; i++) memcpy(out + (size_t)i * s->capacity, c->out[i], frames * sizeof(float));
+    }
+    s->status = status;
+    c->sharedHandled = seq;
+    c->sharedLastNs = now_ns();
+    c->sharedBlocks++;
+    atomic_store((_Atomic(uint32_t) *)&s->replySeq, seq);
+}
+
+/* A run of audio blocks has ended: say how it went, once. */
+static void end_run(Conn *c) {
+    if (c->runBlocks == 0) return;
+    double wall = (double)(c->runLastNs - c->runStartNs) / 1e6;
+    double sound = c->sampleRate > 0 ? (double)c->runFrames / c->sampleRate : 0;
+    hlog("audio: %s: %llu blocks of %u frames%s, %.1f s of sound in %.0f ms, of which %.0f ms inside the plugin "
+         "(longest block %.1f ms)%s",
+         c->name, (unsigned long long)c->runBlocks, (unsigned)c->runBlockFrames, c->runMixedSizes ? " (sizes vary)" : "",
+         sound, wall, (double)c->runRenderNs / 1e6, (double)c->runMaxNs / 1e6,
+         c->sharedBlocks ? ", through shared memory" : ", over the connection");
+    c->sharedBlocks = 0;
+    if (c->runNoticed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          notice_hide();
+        });
+    }
+    c->runBlocks = c->runFrames = c->runRenderNs = c->runStartNs = c->runLastNs = c->runMaxNs = 0;
+    c->runMixedSizes = NO;
+    c->runNoticed = NO;
+}
+
+static const char *request_name(uint32_t op) {
+    switch (op) {
+        case AUBR_OPEN:
+            return "opening";
+        case AUBR_CLOSE:
+            return "closing";
+        case AUBR_SET_FORMAT:
+            return "setting the sample rate";
+        case AUBR_PARAM_INFO:
+        case AUBR_GET_PARAM:
+        case AUBR_PARAM_DISPLAY:
+            return "reading a setting";
+        case AUBR_SET_PARAM:
+            return "changing a setting";
+        case AUBR_RESET:
+            return "resetting";
+        case AUBR_GET_STATE:
+            return "reading all settings";
+        case AUBR_SET_STATE:
+            return "restoring all settings";
+        case AUBR_SHOW_EDITOR:
+            return "showing or hiding the window";
+        default:
+            return "a request";
+    }
+}
+
 static void *serve(void *arg) {
     Conn *c = arg;
     AubrRequest req;
     void *payload = NULL;
     uint32_t payloadCap = 0;
 
-    while (read_all(c->fd, &req, sizeof(req))) {
+    /* Audio is wanted now, whatever else this Mac is doing. */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    for (;;) {
+        if (wait_next(c) == 2) {
+            shared_block(c);
+            continue;
+        }
+        if (!read_all(c->fd, &req, sizeof(req))) break;
         @autoreleasepool {
             if (req.magic != AUBR_MAGIC || req.bytes > MAX_PAYLOAD) break;
+
+            if (req.op == AUBR_WAKE) {
+                /* A block is waiting in the shared memory; watch it from here on. No answer. */
+                if (req.bytes != 0) break;
+                if (c->shared) {
+                    atomic_store((_Atomic(uint32_t) *)&c->shared->helperAwake, 1);
+                    c->sharedLastNs = now_ns();
+                    if (c->sharedPath[0]) {
+                        unlink(c->sharedPath); /* both sides have it open: the name can go */
+                        c->sharedPath[0] = 0;
+                    }
+                }
+                continue;
+            }
 
             if (req.op == AUBR_PROCESS) {
                 UInt32 frames = req.a, nin = req.b >> 16, nout = req.b & 0xffff;
@@ -582,23 +1029,25 @@ static void *serve(void *arg) {
                 BOOL ok = YES;
                 for (UInt32 i = 0; i < nin && ok; i++) ok = read_all(c->fd, c->in[i], frames * sizeof(float));
                 if (!ok) break;
-                c->blockInputs = nin;
-                if (c->unit) {
-                    render_block(c, frames, nout);
-                } else {
-                    for (UInt32 i = 0; i < nout; i++) {
-                        if (nin)
-                            memcpy(c->out[i], c->in[i < nin ? i : nin - 1], frames * sizeof(float));
-                        else
-                            memset(c->out[i], 0, frames * sizeof(float));
-                    }
-                }
+                run_block(c, frames, nin, nout);
+
                 AubrReply r = {0, frames, nout, nout * frames * (uint32_t)sizeof(float)};
-                ok = write_all(c->fd, &r, sizeof(r));
-                for (UInt32 i = 0; i < nout && ok; i++) ok = write_all(c->fd, c->out[i], frames * sizeof(float));
-                if (!ok) break;
+                struct iovec parts[1 + MAX_CHANNELS];
+                parts[0].iov_base = &r;
+                parts[0].iov_len = sizeof(r);
+                for (UInt32 i = 0; i < nout; i++) {
+                    parts[1 + i].iov_base = c->out[i];
+                    parts[1 + i].iov_len = frames * sizeof(float);
+                }
+                if (!write_parts(c->fd, parts, 1 + (int)nout)) break;
                 continue;
             }
+
+            /* Requests that come all the time during a preview do not end a run of audio. */
+            if (req.op != AUBR_POLL_ACTION && req.op != AUBR_GET_PARAM && req.op != AUBR_SET_PARAM &&
+                req.op != AUBR_PARAM_DISPLAY && req.op != AUBR_PARAM_INFO && req.op != AUBR_PING)
+                end_run(c);
+            uint64_t requestBegan = now_ns();
 
             if (req.bytes > payloadCap) {
                 void *grown = realloc(payload, req.bytes);
@@ -612,42 +1061,59 @@ static void *serve(void *arg) {
             switch (req.op) {
                 case AUBR_OPEN: {
                     if (req.bytes != sizeof(AubrOpen)) break;
-                    AubrOpen *o = payload;
-                    close_unit(c);
-                    AudioComponentDescription desc = {o->type, o->subtype, o->manufacturer, 0, 0};
-                    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-                    OSStatus st = comp ? AudioComponentInstanceNew(comp, &c->unit) : -1;
-                    if (st != noErr || !c->unit) {
-                        fprintf(stderr, "cannot open audio unit %08x/%08x/%08x: %d\n", o->type, o->subtype,
-                                o->manufacturer, (int)st);
-                        c->unit = NULL;
+                    AubrOpen wanted = *(AubrOpen *)payload;
+                    AubrOpenReply out = {0};
+                    AubrOpenReply *outRef = &out;
+                    __block OSStatus st = noErr;
+                    __block int failedAt = 0;
+                    on_main("opening a plugin", "", 150, ^{
+                      close_unit_now(c);
+                      AudioComponentDescription desc = {wanted.type, wanted.subtype, wanted.manufacturer, 0, 0};
+                      AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+                      CFStringRef name = NULL;
+                      if (comp && AudioComponentCopyName(comp, &name) == noErr && name) {
+                          CFStringGetCString(name, outRef->name, sizeof(outRef->name), kCFStringEncodingUTF8);
+                          CFRelease(name);
+                      }
+                      strlcpy(c->name, outRef->name, sizeof(c->name));
+                      strlcpy(g_mainJobFor, c->name, sizeof(g_mainJobFor));
+                      st = comp ? AudioComponentInstanceNew(comp, &c->unit) : -1;
+                      if (st != noErr || !c->unit) {
+                          c->unit = NULL;
+                          failedAt = 1;
+                          return;
+                      }
+                      c->sampleRate = wanted.sampleRate > 0 ? wanted.sampleRate : 44100.0;
+                      c->blockSize = wanted.blockSize ? wanted.blockSize : 1024;
+                      st = configure(c);
+                      if (st != noErr) {
+                          close_unit_now(c);
+                          failedAt = 2;
+                          return;
+                      }
+                      load_parameters(c);
+                      Float64 latency = 0;
+                      UInt32 size = sizeof(latency);
+                      if (AudioUnitGetProperty(c->unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &latency,
+                                               &size) == noErr)
+                          outRef->latency = (uint32_t)(latency * c->sampleRate + 0.5);
+                      outRef->numInputs = c->channels;
+                      outRef->numOutputs = c->channels;
+                    });
+                    if (failedAt == 1) {
+                        hlog("cannot open audio unit %08x/%08x/%08x (%s): error %d", wanted.type, wanted.subtype,
+                             wanted.manufacturer, c->name, (int)st);
                         sent = reply(c->fd, 1, 0, 0, NULL, 0);
                         break;
                     }
-                    c->sampleRate = o->sampleRate > 0 ? o->sampleRate : 44100.0;
-                    c->blockSize = o->blockSize ? o->blockSize : 1024;
-                    st = configure(c);
-                    if (st != noErr) {
-                        fprintf(stderr, "cannot configure audio unit: %d\n", (int)st);
-                        close_unit(c);
+                    if (failedAt == 2) {
+                        hlog("cannot set %s up for sound: error %d", c->name, (int)st);
                         sent = reply(c->fd, 2, 0, 0, NULL, 0);
                         break;
                     }
-                    load_parameters(c);
-                    AubrOpenReply out = {0};
-                    Float64 latency = 0;
-                    UInt32 size = sizeof(latency);
-                    if (AudioUnitGetProperty(c->unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &latency,
-                                             &size) == noErr)
-                        out.latency = (uint32_t)(latency * c->sampleRate + 0.5);
-                    out.numInputs = c->channels;
-                    out.numOutputs = c->channels;
-                    CFStringRef name = NULL;
-                    if (AudioComponentCopyName(comp, &name) == noErr && name) {
-                        CFStringGetCString(name, out.name, sizeof(out.name), kCFStringEncodingUTF8);
-                        CFRelease(name);
-                    }
-                    strlcpy(c->name, out.name, sizeof(c->name));
+                    hlog("opened %s in %.0f ms: %u channels at %.0f Hz, %u settings, %u frames of delay", c->name,
+                         ms_since(requestBegan), (unsigned)c->channels, c->sampleRate, (unsigned)c->paramCount,
+                         (unsigned)out.latency);
                     sent = reply(c->fd, 0, c->paramCount, 0, &out, sizeof(out));
                     break;
                 }
@@ -662,11 +1128,13 @@ static void *serve(void *arg) {
                     AubrFormat *f = payload;
                     double rate = f->sampleRate > 0 ? f->sampleRate : c->sampleRate;
                     UInt32 block = f->blockSize ? f->blockSize : c->blockSize;
-                    OSStatus st = noErr;
+                    __block OSStatus st = noErr;
                     if (rate != c->sampleRate || block > c->maxFrames) {
                         c->sampleRate = rate;
                         c->blockSize = block;
-                        st = configure(c);
+                        on_main("setting a plugin up for another sample rate", c->name, 60, ^{
+                          st = configure(c);
+                        });
                     } else {
                         c->blockSize = block;
                     }
@@ -730,14 +1198,18 @@ static void *serve(void *arg) {
                     break;
 
                 case AUBR_GET_STATE: {
-                    CFPropertyListRef state = NULL;
-                    UInt32 size = sizeof(state);
-                    if (!c->unit || AudioUnitGetProperty(c->unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global,
-                                                         0, &state, &size) != noErr ||
-                        !state)
-                        break;
-                    CFDataRef data = CFPropertyListCreateData(NULL, state, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
-                    CFRelease(state);
+                    __block CFDataRef data = NULL;
+                    if (!c->unit) break;
+                    on_main("reading a plugin's settings", c->name, 60, ^{
+                      CFPropertyListRef state = NULL;
+                      UInt32 size = sizeof(state);
+                      if (AudioUnitGetProperty(c->unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &state,
+                                               &size) != noErr ||
+                          !state)
+                          return;
+                      data = CFPropertyListCreateData(NULL, state, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+                      CFRelease(state);
+                    });
                     if (!data) break;
                     sent = reply(c->fd, 0, 0, 0, CFDataGetBytePtr(data), (uint32_t)CFDataGetLength(data));
                     CFRelease(data);
@@ -751,8 +1223,12 @@ static void *serve(void *arg) {
                         data ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
                     if (data) CFRelease(data);
                     if (!state) break;
-                    OSStatus st = AudioUnitSetProperty(c->unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0,
-                                                       &state, sizeof(state));
+                    __block OSStatus st = noErr;
+                    on_main("restoring a plugin's settings", c->name, 60, ^{
+                      CFPropertyListRef value = state;
+                      st = AudioUnitSetProperty(c->unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &value,
+                                                sizeof(value));
+                    });
                     CFRelease(state);
                     sent = reply(c->fd, st == noErr ? 0 : 5, 0, 0, NULL, 0);
                     break;
@@ -792,14 +1268,52 @@ static void *serve(void *arg) {
                     sent = reply(c->fd, 0, 0, 0, NULL, 0);
                     break;
 
+                case AUBR_SHARE: {
+                    /* A file both sides map, for sound to travel through (see protocol.h). */
+                    uint32_t capacity = req.a < 256 ? 256 : (req.a > 65536 ? 65536 : req.a);
+                    size_t bytes = sizeof(AubrShared) + (size_t)2 * MAX_CHANNELS * capacity * sizeof(float);
+                    AubrShareReply out = {0};
+                    drop_shared(c);
+                    snprintf(c->sharedPath, sizeof(c->sharedPath), "%saubridge-%d-%d.shared",
+                             NSTemporaryDirectory().fileSystemRepresentation, (int)getpid(), c->fd);
+                    int file = open(c->sharedPath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+                    void *memory = MAP_FAILED;
+                    if (file >= 0 && ftruncate(file, (off_t)bytes) == 0)
+                        memory = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+                    if (file >= 0) close(file);
+                    if (memory == MAP_FAILED) {
+                        hlog("shared memory could not be set up for %s (%s); its sound goes over the connection", c->name,
+                             strerror(errno));
+                        unlink(c->sharedPath);
+                        c->sharedPath[0] = 0;
+                        break;
+                    }
+                    c->shared = memory;
+                    c->sharedBytes = bytes;
+                    c->sharedHandled = 0;
+                    c->sharedLastNs = 0;
+                    memset(c->shared, 0, sizeof(AubrShared));
+                    c->shared->magic = AUBR_SHARED_MAGIC;
+                    c->shared->capacity = capacity;
+                    c->shared->channels = MAX_CHANNELS;
+                    out.bytes = (uint32_t)bytes;
+                    strlcpy(out.path, c->sharedPath, sizeof(out.path));
+                    sent = reply(c->fd, 0, capacity, MAX_CHANNELS, &out, sizeof(out));
+                    break;
+                }
+
                 default:
                     break;
             }
             /* Every request gets an answer, so the other side never waits forever. */
             if (!sent && !reply(c->fd, 0xffff, 0, 0, NULL, 0)) break;
+            if (req.op != AUBR_OPEN && ms_since(requestBegan) > 150)
+                hlog("slow: %s took %.0f ms (%s)", request_name(req.op), ms_since(requestBegan), c->name);
         }
     }
 
+    end_run(c);
+    drop_shared(c);
     close_unit(c);
     close(c->fd);
     for (int i = 0; i < MAX_CHANNELS; i++) {
@@ -953,6 +1467,7 @@ int main(int argc, char *argv[]) {
         if (!strcmp(argv[i], "--describe") && i + 3 < argc)
             return describe_unit(parse_code(argv[i + 1]), parse_code(argv[i + 2]), parse_code(argv[i + 3]));
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--test-stall") && i + 1 < argc) g_testStall = (UInt32)atoi(argv[++i]);
         if (!strcmp(argv[i], "--exit-with") && i + 1 < argc) {
             pid_t pid = (pid_t)atoi(argv[++i]);
             pthread_t watcher;
@@ -995,6 +1510,37 @@ int main(int argc, char *argv[]) {
         [NSApplication sharedApplication];
         /* No Dock icon of its own, but allowed to show windows. */
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+        /* With no window showing, macOS would slow this process down to save
+           power ("App Nap"), in the middle of processing sound for Audition. */
+        static id awake;
+        awake = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                              reason:@"Hosting audio plugins"];
+
+        const char *quiet = getenv("AUBRIDGE_NO_NOTICE");
+        if (quiet && quiet[0] == '1') g_noticeWanted = NO;
+
+        /* The main thread says it is alive twice a second, also while a plugin
+           shows a question of its own; a thread on the side watches for silence. */
+        atomic_store(&g_mainBeat, now_ns());
+        CFRunLoopTimerRef beat = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent(), 0.5, 0, 0,
+                                                                 ^(CFRunLoopTimerRef timer) {
+                                                                   (void)timer;
+                                                                   atomic_store(&g_mainBeat, now_ns());
+                                                                 });
+        CFRunLoopAddTimer(CFRunLoopGetMain(), beat, kCFRunLoopCommonModes);
+        pthread_t watcher;
+        if (pthread_create(&watcher, NULL, watch_main_thread, NULL) == 0) pthread_detach(watcher);
+
+        /* Shared-memory files an earlier helper left behind when it ended badly. */
+        NSString *temp = NSTemporaryDirectory();
+        for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:temp error:NULL]) {
+            if ([name hasPrefix:@"aubridge-"] && [name hasSuffix:@".shared"])
+                unlink([temp stringByAppendingPathComponent:name].fileSystemRepresentation);
+        }
+
+        hlog("helper ready on port %d", port);
         [NSApp run];
     }
     return 0;

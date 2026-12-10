@@ -20,12 +20,20 @@
  * counts are given, the stand-in does not contact the helper until the plugin
  * is actually used, so a host can scan hundreds of stand-ins quickly.
  *
- * If the helper cannot be reached, audio passes through unchanged.
+ * If the helper cannot be reached, audio passes through unchanged. If it
+ * stops answering while a plugin is in use, this stand-in gives up on it after
+ * a set time instead of waiting for good, lets the sound through unchanged
+ * from then on, and says so once in a message. The host never hangs on a
+ * plugin that hangs.
+ *
+ * AUBRIDGE_LOG names a file this DLL writes what it did to: what the host set,
+ * how long things took, and anything that went wrong.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +43,14 @@
 #include "vst2_abi.h"
 
 #define MAX_CHANNELS 8
+
+/* How long the Mac side may take to answer, in milliseconds. */
+#define WAIT_USUAL 20000   /* a setting, a block of sound */
+#define WAIT_SETTINGS 60000 /* all settings at once, a new sample rate */
+#define WAIT_LONG 120000   /* opening a plugin or its window: it may first ask about its licence */
+
+/* Frames per channel the shared memory is asked to hold; longer blocks go over the connection. */
+#define SHARED_FRAMES 16384
 
 typedef struct Bridge {
     AEffect fx; /* must stay first: the host holds a pointer to it */
@@ -58,11 +74,109 @@ typedef struct Bridge {
     struct {
         int16_t top, left, bottom, right;
     } rect;
+    int everOpened;   /* the Mac side had this plugin open at least once */
+    int broken;       /* it stopped answering: no more attempts, sound passes through */
+    DWORD waitNow;    /* what the connection's time limit is set to */
+    char *io;         /* one buffer for a whole request or reply of sound */
+    int ioSize;
+    int finishing;    /* OK or Cancel was pressed in the host's dialog on the user's behalf */
+    AubrShared *shared; /* sound travels through here when set (see protocol.h) */
+    HANDLE sharedFile, sharedMap;
+    unsigned sharedBlocks;
+    /* for the log */
+    unsigned blocks;
+    double frames, busyMs, longestMs;
+    int lastBlockSize;
 } Bridge;
 
 static HINSTANCE g_module;
 
 static void ensure_connected(Bridge *b);
+
+/* ------------------------------------------------------------------ */
+/* The log                                                             */
+/* ------------------------------------------------------------------ */
+
+static HANDLE g_log = INVALID_HANDLE_VALUE;
+static int g_logTried;
+
+static void slog(const Bridge *b, const char *format, ...) {
+    char line[420];
+    SYSTEMTIME now;
+    DWORD written;
+    va_list args;
+    int used, more;
+
+    if (!g_logTried) {
+        char path[MAX_PATH];
+        DWORD n = GetEnvironmentVariableA("AUBRIDGE_LOG", path, sizeof(path));
+        g_logTried = 1;
+        if (n > 0 && n < sizeof(path))
+            g_log = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (g_log == INVALID_HANDLE_VALUE) return;
+    GetLocalTime(&now);
+    used = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u %s: ", now.wHour, now.wMinute, now.wSecond,
+                    now.wMilliseconds, b ? b->name : "stand-in");
+    va_start(args, format);
+    more = vsnprintf(line + used, sizeof(line) - (size_t)used - 2, format, args);
+    va_end(args);
+    if (more < 0 || more > (int)sizeof(line) - used - 2) more = (int)sizeof(line) - used - 2;
+    used += more;
+    line[used++] = '\n';
+    WriteFile(g_log, line, (DWORD)used, &written, NULL);
+}
+
+/* The usual time limit. A test can shorten it (AUBRIDGE_WAIT_MS) to see a hung plugin given up on. */
+static DWORD usual_wait(void) {
+    static DWORD value;
+    if (!value) {
+        char text[16];
+        DWORD n = GetEnvironmentVariableA("AUBRIDGE_WAIT_MS", text, sizeof(text));
+        value = WAIT_USUAL;
+        if (n > 0 && n < sizeof(text) && atoi(text) >= 200) value = (DWORD)atoi(text);
+    }
+    return value;
+}
+
+static double now_ms(void) {
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER count;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&count);
+    return (double)count.QuadPart * 1000.0 / (double)frequency.QuadPart;
+}
+
+/* ------------------------------------------------------------------ */
+/* Telling the user, once, that a plugin stopped answering             */
+/* ------------------------------------------------------------------ */
+
+static volatile LONG g_notePending; /* 0 none, 1 waiting to be shown, 2 showing */
+static char g_noteText[360];
+
+static void note_for_user(const Bridge *b) {
+    if (InterlockedCompareExchange(&g_notePending, 1, 0) != 0) return;
+    snprintf(g_noteText, sizeof(g_noteText),
+             "%s stopped answering, so from that point the sound was let through unchanged.\n\n"
+             "If an effect was being applied, undo it (Edit > Undo) and try again. "
+             "Choosing the plugin again starts it afresh.",
+             b->name);
+}
+
+/* Called where the host is not in the middle of sound: shows the message if there is one. */
+static void show_note(void) {
+    char quiet[8];
+    DWORD n;
+
+    if (InterlockedCompareExchange(&g_notePending, 2, 1) != 1) return;
+    n = GetEnvironmentVariableA("AUBRIDGE_NO_MESSAGE", quiet, sizeof(quiet));
+    if (n > 0 && n < sizeof(quiet) && quiet[0] == '1')
+        slog(NULL, "message not shown (a test asked for none): a plugin stopped answering");
+    else
+        MessageBoxA(GetActiveWindow(), g_noteText, "AuditionM", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    InterlockedExchange(&g_notePending, 0);
+}
 
 /* ------------------------------------------------------------------ */
 /* Socket helpers                                                      */
@@ -82,7 +196,8 @@ static int send_all(SOCKET s, const void *data, int bytes) {
 static int recv_all(SOCKET s, void *data, int bytes) {
     char *p = (char *)data;
     while (bytes > 0) {
-        int n = recv(s, p, bytes, 0);
+        /* Ask for all of it at once: every call here goes through Wine's server. */
+        int n = recv(s, p, bytes, MSG_WAITALL);
         if (n <= 0) return 0;
         p += n;
         bytes -= n;
@@ -100,12 +215,66 @@ static int recv_discard(SOCKET s, int bytes) {
     return 1;
 }
 
+static void drop_shared(Bridge *b) {
+    if (b->shared) UnmapViewOfFile(b->shared);
+    if (b->sharedMap) CloseHandle(b->sharedMap);
+    if (b->sharedFile && b->sharedFile != INVALID_HANDLE_VALUE) CloseHandle(b->sharedFile);
+    b->shared = NULL;
+    b->sharedMap = NULL;
+    b->sharedFile = NULL;
+}
+
 static void drop_connection(Bridge *b) {
+    drop_shared(b);
     if (b->sock != INVALID_SOCKET) {
         closesocket(b->sock);
         b->sock = INVALID_SOCKET;
     }
     b->connected = 0;
+    b->waitNow = 0;
+}
+
+/* How long the next answer may take. Set only when it changes. */
+static void set_wait(Bridge *b, DWORD ms) {
+    if (b->sock == INVALID_SOCKET || b->waitNow == ms) return;
+    setsockopt(b->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+    setsockopt(b->sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
+    b->waitNow = ms;
+}
+
+static DWORD wait_for(uint32_t op) {
+    switch (op) {
+    case AUBR_OPEN:
+    case AUBR_SHOW_EDITOR:
+        return WAIT_LONG;
+    case AUBR_GET_STATE:
+    case AUBR_SET_STATE:
+    case AUBR_SET_FORMAT:
+    case AUBR_CLOSE:
+        return WAIT_SETTINGS;
+    default:
+        return usual_wait();
+    }
+}
+
+/*
+ * The Mac side did not answer, or went away. Called with the lock held, right
+ * after the failed send or receive. A plugin that was working is given up
+ * for good: starting it over silently would carry on with none of the
+ * settings the user made.
+ */
+static void lost(Bridge *b, const char *doing) {
+    int error = WSAGetLastError();
+    drop_connection(b);
+    if (b->broken) return;
+    if (error == WSAETIMEDOUT)
+        slog(b, "no answer from the Mac side while %s; given up", doing);
+    else
+        slog(b, "the Mac side went away while %s (error %d)", doing, error);
+    if (b->everOpened || error == WSAETIMEDOUT) {
+        b->broken = 1;
+        note_for_user(b);
+    }
 }
 
 /*
@@ -119,6 +288,8 @@ static int call(Bridge *b, uint32_t op, uint32_t a, uint32_t bb, const void *pay
     AubrReply reply;
     int ok = 0;
 
+    double began;
+
     if (outBytes) *outBytes = 0;
     ensure_connected(b);
     if (!b->connected) return 0;
@@ -130,20 +301,26 @@ static int call(Bridge *b, uint32_t op, uint32_t a, uint32_t bb, const void *pay
     req.bytes = bytes;
 
     EnterCriticalSection(&b->lock);
-    if (b->connected && send_all(b->sock, &req, sizeof(req)) && (bytes == 0 || send_all(b->sock, payload, (int)bytes)) &&
-        recv_all(b->sock, &reply, sizeof(reply))) {
-        uint32_t take = reply.bytes < outCap ? reply.bytes : outCap;
-        if ((take == 0 || recv_all(b->sock, out, (int)take)) &&
-            (reply.bytes == take || recv_discard(b->sock, (int)(reply.bytes - take)))) {
-            if (outBytes) *outBytes = take;
-            if (replyOut) *replyOut = reply;
-            ok = (reply.status == 0);
+    began = now_ms();
+    if (b->connected) {
+        set_wait(b, wait_for(op));
+        if (send_all(b->sock, &req, sizeof(req)) && (bytes == 0 || send_all(b->sock, payload, (int)bytes)) &&
+            recv_all(b->sock, &reply, sizeof(reply))) {
+            uint32_t take = reply.bytes < outCap ? reply.bytes : outCap;
+            if ((take == 0 || recv_all(b->sock, out, (int)take)) &&
+                (reply.bytes == take || recv_discard(b->sock, (int)(reply.bytes - take)))) {
+                if (outBytes) *outBytes = take;
+                if (replyOut) *replyOut = reply;
+                ok = (reply.status == 0);
+            } else {
+                lost(b, "reading an answer");
+            }
         } else {
-            drop_connection(b);
+            lost(b, op == AUBR_OPEN ? "opening the plugin" : op == AUBR_SHOW_EDITOR ? "opening its window" : "waiting for an answer");
         }
-    } else {
-        drop_connection(b);
     }
+    if (op != AUBR_POLL_ACTION && now_ms() - began > 250.0)
+        slog(b, "request %u took %.0f ms", (unsigned)op, now_ms() - began);
     LeaveCriticalSection(&b->lock);
     return ok;
 }
@@ -174,6 +351,8 @@ static int connect_helper(Bridge *b) {
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
     b->sock = s;
     b->connected = 1;
+    b->waitNow = 0;
+    set_wait(b, usual_wait());
     return 1;
 }
 
@@ -252,10 +431,55 @@ static int read_description(Bridge *b, int *inputs, int *outputs, int *params, i
 /* Connecting                                                          */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Asks the helper for memory both sides can see, so sound need not travel over
+ * the connection (see protocol.h for why and how). If any step fails, sound
+ * simply keeps going over the connection.
+ */
+static void setup_shared(Bridge *b) {
+    AubrReply reply;
+    AubrShareReply share;
+    AubrShared *view;
+    uint32_t got = 0;
+    char off[8], path[300];
+    DWORD n = GetEnvironmentVariableA("AUBRIDGE_NO_SHARED", off, sizeof(off));
+    int i;
+
+    if (n > 0 && n < sizeof(off) && off[0] == '1') return;
+    memset(&share, 0, sizeof(share));
+    if (!call(b, AUBR_SHARE, SHARED_FRAMES, 0, NULL, 0, &reply, &share, sizeof(share), &got) || got != sizeof(share)) {
+        slog(b, "no shared memory from the Mac side; sound goes over the connection");
+        return;
+    }
+    share.path[sizeof(share.path) - 1] = 0;
+    if (share.path[0] != '/' || share.bytes < sizeof(AubrShared)) return;
+    /* The Mac's "/x/y" is "Z:\x\y" here. */
+    snprintf(path, sizeof(path), "Z:%s", share.path);
+    for (i = 0; path[i]; i++) {
+        if (path[i] == '/') path[i] = '\\';
+    }
+    b->sharedFile = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (b->sharedFile != INVALID_HANDLE_VALUE)
+        b->sharedMap = CreateFileMappingA(b->sharedFile, NULL, PAGE_READWRITE, 0, share.bytes, NULL);
+    view = b->sharedMap ? (AubrShared *)MapViewOfFile(b->sharedMap, FILE_MAP_ALL_ACCESS, 0, 0, share.bytes) : NULL;
+    if (view && view->magic == AUBR_SHARED_MAGIC && view->capacity >= 64 && view->channels >= 1 &&
+        sizeof(AubrShared) + (uint64_t)2 * view->channels * view->capacity * sizeof(float) <= share.bytes) {
+        b->shared = view;
+        slog(b, "sound goes through shared memory (blocks of up to %u frames)", (unsigned)view->capacity);
+        return;
+    }
+    slog(b, "the shared memory could not be opened here (error %lu); sound goes over the connection",
+         (unsigned long)GetLastError());
+    b->shared = view; /* so that drop_shared lets go of whatever was opened */
+    drop_shared(b);
+}
+
 /* Connects and asks the helper to load the Audio Unit. */
 static int open_remote(Bridge *b, AubrReply *reply, AubrOpenReply *opened) {
     AubrOpen request;
     uint32_t got = 0;
+    double began;
 
     if (!connect_helper(b)) return 0;
     request.type = b->type;
@@ -263,9 +487,16 @@ static int open_remote(Bridge *b, AubrReply *reply, AubrOpenReply *opened) {
     request.manufacturer = b->manufacturer;
     request.sampleRate = b->sampleRate;
     request.blockSize = (uint32_t)b->blockSize;
+    began = now_ms();
     if (call(b, AUBR_OPEN, 0, 0, &request, sizeof(request), reply, opened, sizeof(*opened), &got) &&
-        got == sizeof(*opened))
+        got == sizeof(*opened)) {
+        b->everOpened = 1;
+        slog(b, "opened on the Mac side in %.0f ms (sample rate %.0f, block size %d)", now_ms() - began,
+             (double)b->sampleRate, b->blockSize);
+        setup_shared(b);
         return 1;
+    }
+    slog(b, "could not be opened on the Mac side (%.0f ms)", now_ms() - began);
     EnterCriticalSection(&b->lock);
     drop_connection(b);
     LeaveCriticalSection(&b->lock);
@@ -278,7 +509,7 @@ static void ensure_connected(Bridge *b) {
     AubrOpenReply opened;
     DWORD now;
 
-    if (b->connected) return;
+    if (b->connected || b->broken) return;
     EnterCriticalSection(&b->lock);
     now = GetTickCount();
     if (!b->connected && (!b->everTried || now - b->lastAttempt >= 2000)) {
@@ -308,38 +539,165 @@ static void send_format(Bridge *b) {
     call(b, AUBR_SET_FORMAT, 0, 0, &fmt, sizeof(fmt), NULL, NULL, 0, NULL);
 }
 
+/* When sound last went through any stand-in (for the watch on a hidden host dialog). */
+static volatile DWORD g_lastSound;
+
+static int ensure_io(Bridge *b, int bytes) {
+    char *grown;
+    if (b->ioSize >= bytes) return 1;
+    grown = (char *)realloc(b->io, (size_t)bytes);
+    if (!grown) return 0;
+    b->io = grown;
+    b->ioSize = bytes;
+    return 1;
+}
+
+/* Has the helper gone? Asked now and then while waiting on the shared memory. */
+static int helper_gone(SOCKET s) {
+    fd_set readable;
+    struct timeval none = {0, 0};
+    char probe;
+
+    FD_ZERO(&readable);
+    FD_SET(s, &readable);
+    if (select(0, &readable, NULL, NULL, &none) <= 0) return 0; /* nothing to read: it is still there */
+    return recv(s, &probe, 1, MSG_PEEK) <= 0;                   /* "readable" with nothing in it: closed */
+}
+
+/*
+ * Waits until the helper has answered block `seq`. A plugin usually answers
+ * within a fraction of a millisecond, so look without pause first, then let
+ * other threads run in between, then sleep a millisecond at a time.
+ */
+static int wait_shared(Bridge *b, uint32_t seq) {
+    volatile uint32_t *reply = &b->shared->replySeq;
+    DWORD began = 0, now;
+    unsigned turns;
+
+    for (turns = 0;; turns++) {
+        if (*reply == seq) return 1;
+        if (turns < 4000) {
+            YieldProcessor();
+        } else if (turns < 6000) {
+            SwitchToThread();
+        } else {
+            now = GetTickCount();
+            if (!began) began = now;
+            if (now - began > usual_wait()) {
+                WSASetLastError(WSAETIMEDOUT);
+                return 0;
+            }
+            if ((turns & 127) == 0 && helper_gone(b->sock)) {
+                WSASetLastError(WSAECONNRESET);
+                return 0;
+            }
+            Sleep(1);
+        }
+    }
+}
+
+/* Writes how the sound went since the last time, and starts counting anew. */
+static void log_sound(Bridge *b, const char *when) {
+    if (!b->blocks) return;
+    slog(b, "%s: %u blocks (last one %d frames), %.1f s of sound, %.0f ms spent in this stand-in, longest block %.1f ms, %u through shared memory",
+         when, b->blocks, b->lastBlockSize, b->sampleRate > 0 ? b->frames / (double)b->sampleRate : 0.0, b->busyMs,
+         b->longestMs, b->sharedBlocks);
+    b->blocks = 0;
+    b->sharedBlocks = 0;
+    b->frames = b->busyMs = b->longestMs = 0;
+}
+
 static void __cdecl process_replacing(AEffect *fx, float **inputs, float **outputs, int32_t frames) {
     Bridge *b = (Bridge *)fx->object;
     int nin = fx->numInputs, nout = fx->numOutputs;
     int i, done = 0;
 
     if (frames <= 0) return;
+    g_lastSound = GetTickCount();
     ensure_connected(b);
     if (b->connected) {
-        AubrRequest req;
-        AubrReply reply;
-        req.magic = AUBR_MAGIC;
-        req.op = AUBR_PROCESS;
-        req.a = (uint32_t)frames;
-        req.b = ((uint32_t)nin << 16) | (uint32_t)nout;
-        req.bytes = (uint32_t)(nin * frames) * sizeof(float);
+        /*
+         * One message out and one back. Every send and receive here is a trip
+         * through Wine's server, so the header and all channels travel
+         * together, and the whole answer is waited for in one go.
+         */
+        int channelBytes = frames * (int)sizeof(float);
+        int outBytes = (int)sizeof(AubrRequest) + nin * channelBytes;
+        int backBytes = (int)sizeof(AubrReply) + nout * channelBytes;
+        double began = now_ms(), took;
 
         EnterCriticalSection(&b->lock);
-        if (b->connected && send_all(b->sock, &req, sizeof(req))) {
+        if (b->connected && b->shared && (uint32_t)frames <= b->shared->capacity && (uint32_t)nin <= b->shared->channels &&
+            (uint32_t)nout <= b->shared->channels) {
+            AubrShared *s = b->shared;
+            float *in = (float *)(void *)(s + 1);
+            float *out = in + (size_t)s->channels * s->capacity;
+            uint32_t seq;
             int ok = 1;
-            for (i = 0; i < nin && ok; i++) ok = send_all(b->sock, inputs[i], frames * (int)sizeof(float));
-            if (ok) ok = recv_all(b->sock, &reply, sizeof(reply));
-            if (ok && reply.status == 0 && reply.bytes == (uint32_t)(nout * frames) * sizeof(float)) {
-                for (i = 0; i < nout && ok; i++) ok = recv_all(b->sock, outputs[i], frames * (int)sizeof(float));
-                done = ok;
-            } else if (ok) {
-                ok = recv_discard(b->sock, (int)reply.bytes);
+
+            for (i = 0; i < nin; i++) memcpy(in + (size_t)i * s->capacity, inputs[i], (size_t)channelBytes);
+            s->frames = (uint32_t)frames;
+            s->inputs = (uint32_t)nin;
+            s->outputs = (uint32_t)nout;
+            /* Raising the number is also what makes everything written above visible to the helper. */
+            seq = (uint32_t)InterlockedIncrement((LONG volatile *)&s->requestSeq);
+            if (!s->helperAwake) {
+                /* It is waiting on the connection: one short message brings it over. */
+                AubrRequest wake;
+                wake.magic = AUBR_MAGIC;
+                wake.op = AUBR_WAKE;
+                wake.a = wake.b = wake.bytes = 0;
+                set_wait(b, usual_wait());
+                ok = send_all(b->sock, &wake, sizeof(wake));
             }
-            if (!ok) drop_connection(b);
-        } else {
-            drop_connection(b);
+            if (ok) ok = wait_shared(b, seq);
+            if (ok) {
+                if (s->status == 0) {
+                    for (i = 0; i < nout; i++) memcpy(outputs[i], out + (size_t)i * s->capacity, (size_t)channelBytes);
+                    done = 1;
+                }
+                b->sharedBlocks++;
+            } else {
+                lost(b, "processing sound");
+            }
+        } else if (b->connected && ensure_io(b, outBytes > backBytes ? outBytes : backBytes)) {
+            AubrRequest *req = (AubrRequest *)(void *)b->io;
+            AubrReply reply;
+            int ok;
+
+            req->magic = AUBR_MAGIC;
+            req->op = AUBR_PROCESS;
+            req->a = (uint32_t)frames;
+            req->b = ((uint32_t)nin << 16) | (uint32_t)nout;
+            req->bytes = (uint32_t)(nin * channelBytes);
+            for (i = 0; i < nin; i++) memcpy(b->io + sizeof(AubrRequest) + (size_t)i * (size_t)channelBytes, inputs[i], (size_t)channelBytes);
+
+            /* A very long block may rightly take long; anything else gets the usual limit. */
+            set_wait(b, frames > 262144 ? WAIT_LONG : usual_wait());
+            ok = send_all(b->sock, b->io, outBytes);
+            /* The helper answers a block with all of its sound, or goes away. */
+            if (ok) ok = recv_all(b->sock, b->io, backBytes);
+            if (ok) {
+                memcpy(&reply, b->io, sizeof(reply));
+                if (reply.status == 0 && reply.bytes == (uint32_t)(nout * channelBytes)) {
+                    for (i = 0; i < nout; i++)
+                        memcpy(outputs[i], b->io + sizeof(AubrReply) + (size_t)i * (size_t)channelBytes, (size_t)channelBytes);
+                    done = 1;
+                } else {
+                    ok = 0;
+                    WSASetLastError(0);
+                }
+            }
+            if (!ok) lost(b, "processing sound");
         }
         LeaveCriticalSection(&b->lock);
+
+        took = now_ms() - began;
+        b->blocks++;
+        b->frames += frames;
+        b->busyMs += took;
+        if (took > b->longestMs) b->longestMs = took;
+        b->lastBlockSize = frames;
     }
 
     if (!done) {
@@ -461,12 +819,47 @@ static void show_host(Bridge *b) {
     }
 }
 
+/*
+ * After OK or Cancel was pressed for the user, the host's dialog goes away by
+ * itself, often only once the sound has been processed. It stays hidden until
+ * then: shown, it would sit there blank, because the host is busy with the
+ * sound and cannot draw. Should it still exist once the host is idle again, it
+ * is shown after all, so nobody is left with a window they cannot see.
+ */
+static HWND g_watchDialog;
+static DWORD g_watchSince;
+static UINT_PTR g_watchTimer;
+
+static void CALLBACK watch_dialog_proc(HWND window, UINT message, UINT_PTR id, DWORD now) {
+    (void)window;
+    (void)message;
+    if (g_watchDialog && IsWindow(g_watchDialog) && !IsWindowVisible(g_watchDialog)) {
+        /* Still at work on the sound, or the button was only just pressed. */
+        if (now - g_lastSound < 1500 || now - g_watchSince < 2500) return;
+        ShowWindow(g_watchDialog, SW_SHOW);
+        SetForegroundWindow(g_watchDialog);
+        slog(NULL, "the host's dialog was still there after OK or Cancel; it is shown again");
+    }
+    KillTimer(NULL, id);
+    g_watchTimer = 0;
+    g_watchDialog = NULL;
+}
+
+static void watch_dialog(HWND dialog) {
+    g_watchDialog = dialog;
+    g_watchSince = GetTickCount();
+    if (g_watchTimer) KillTimer(NULL, g_watchTimer);
+    g_watchTimer = SetTimer(NULL, 0, 500, watch_dialog_proc);
+}
+
 static void poll_actions(Bridge *b) {
     AubrReply reply;
     HWND button = NULL;
     int previewing;
 
     if (!b->hostDialog || !IsWindow(b->hostDialog)) return;
+    /* A plugin that stopped answering: say so now, while nothing else is going on. */
+    show_note();
     /* The host shows its dialog after asking for this panel, so hide it from here. */
     if (b->wantHidden && IsWindowVisible(b->hostDialog)) ShowWindow(b->hostDialog, SW_HIDE);
 
@@ -493,10 +886,18 @@ static void poll_actions(Bridge *b) {
     default:
         return;
     }
-    if (button)
+    if (button) {
+        if (reply.a == AUBR_ACT_OK || reply.a == AUBR_ACT_CANCEL) {
+            slog(b, reply.a == AUBR_ACT_OK ? "OK pressed in the host's dialog for the user" : "Cancel pressed in the host's dialog for the user");
+            if (b->wantHidden) {
+                b->finishing = 1;
+                watch_dialog(b->hostDialog);
+            }
+        }
         PostMessageA(GetParent(button), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(button), BN_CLICKED), (LPARAM)button);
-    else
+    } else {
         show_host(b);
+    }
 }
 
 static LRESULT CALLBACK editor_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -574,10 +975,12 @@ static void editor_close(Bridge *b) {
         DestroyWindow(b->editor);
         b->editor = NULL;
     }
-    /* Should the host keep its dialog open after this, it must not stay hidden. */
-    if (b->wantHidden && b->hostDialog && IsWindow(b->hostDialog) && !IsWindowVisible(b->hostDialog))
+    /* Should the host keep its dialog open after this, it must not stay hidden.
+       Right after OK or Cancel it is on its way out, and the watch set then sees to the rest. */
+    if (b->wantHidden && !b->finishing && b->hostDialog && IsWindow(b->hostDialog) && !IsWindowVisible(b->hostDialog))
         ShowWindow(b->hostDialog, SW_SHOW);
     b->wantHidden = 0;
+    b->finishing = 0;
     b->hostDialog = NULL;
     if (b->connected) call(b, AUBR_SHOW_EDITOR, 0, 0, NULL, 0, NULL, NULL, 0, NULL);
 }
@@ -600,11 +1003,18 @@ static intptr_t __cdecl dispatcher(AEffect *fx, int32_t opcode, int32_t index, i
         *(void **)ptr = &b->rect;
         return 1;
 
-    case FX_EDIT_OPEN:
-        return editor_open(b, (HWND)ptr);
+    case FX_EDIT_OPEN: {
+        double began = now_ms();
+        intptr_t opened = editor_open(b, (HWND)ptr);
+        slog(b, "the host opened the panel: %s, %.0f ms", opened == 1 ? "the plugin's own window is up" : "its window did not open",
+             now_ms() - began);
+        return opened;
+    }
 
     case FX_EDIT_CLOSE:
+        if (b->editor) slog(b, "the host closed the panel");
         editor_close(b);
+        show_note();
         return 0;
 
     case FX_EDIT_IDLE:
@@ -614,9 +1024,12 @@ static intptr_t __cdecl dispatcher(AEffect *fx, int32_t opcode, int32_t index, i
         /* Automated tests only: queue an action as if a button had been clicked. */
         return call(b, AUBR_TEST_ACTION, (uint32_t)index, 0, NULL, 0, NULL, NULL, 0, NULL) ? 1 : 0;
 
-    case FX_CLOSE:
+    case FX_CLOSE: {
+        double began = now_ms();
+        log_sound(b, "closing");
         editor_close(b);
         if (b->connected) call(b, AUBR_CLOSE, 0, 0, NULL, 0, NULL, NULL, 0, NULL);
+        if (b->everOpened) slog(b, "closed (%.0f ms)", now_ms() - began);
         b->everTried = 1;
         b->lastAttempt = GetTickCount();
         EnterCriticalSection(&b->lock);
@@ -625,21 +1038,31 @@ static intptr_t __cdecl dispatcher(AEffect *fx, int32_t opcode, int32_t index, i
         DeleteCriticalSection(&b->lock);
         free(b->scratch);
         free(b->chunk);
+        free(b->io);
         free(b);
+        show_note();
         return 0;
+    }
 
     case FX_SET_SAMPLE_RATE:
+        if (b->sampleRate != opt) slog(b, "the host sets the sample rate to %.0f", (double)opt);
         b->sampleRate = opt;
         send_format(b);
         return 0;
 
     case FX_SET_BLOCK_SIZE:
+        if (b->blockSize != (int)value) slog(b, "the host sets the block size to %d", (int)value);
         b->blockSize = (int)value;
         send_format(b);
         return 0;
 
     case FX_MAINS_CHANGED:
-        if (value) call(b, AUBR_RESET, 0, 0, NULL, 0, NULL, NULL, 0, NULL);
+        if (value) {
+            call(b, AUBR_RESET, 0, 0, NULL, 0, NULL, NULL, 0, NULL);
+        } else {
+            log_sound(b, "sound stopped");
+            show_note();
+        }
         return 0;
 
     case FX_GET_PARAM_NAME:

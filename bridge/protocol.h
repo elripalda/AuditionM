@@ -31,7 +31,9 @@ enum {
     AUBR_SHOW_EDITOR,   /* a = 1 show, 0 hide */
     AUBR_PING,
     AUBR_POLL_ACTION,   /* a = 1 while the host is previewing -> a = one of AUBR_ACT_*, then cleared */
-    AUBR_TEST_ACTION    /* a = an AUBR_ACT_* to queue, as if clicked (automated tests only) */
+    AUBR_TEST_ACTION,   /* a = an AUBR_ACT_* to queue, as if clicked (automated tests only) */
+    AUBR_SHARE,         /* a = frames per channel wanted -> payload AubrShareReply: sets up shared memory for sound */
+    AUBR_WAKE           /* no payload and no reply: a block is waiting in the shared memory */
 };
 
 /*
@@ -89,5 +91,42 @@ typedef struct {
     float sampleRate;
     uint32_t blockSize;
 } AubrFormat;
+
+/*
+ * Sound through shared memory. A block sent over the connection costs a
+ * millisecond or more whatever its size, because under Wine every send and
+ * receive goes through Wine's server; a host that works in small blocks then
+ * spends nearly all its time on the trip. So after opening a plugin the
+ * stand-in asks for a file both sides map (AUBR_SHARE). From then on a block
+ * is: copy the input in, raise requestSeq, wait for replySeq to match, copy
+ * the output out. No call leaves the process while blocks follow each other.
+ *
+ * The helper watches requestSeq for a short while after each block, then goes
+ * back to waiting on the connection and clears helperAwake first. A stand-in
+ * that finds helperAwake clear sends AUBR_WAKE after raising requestSeq.
+ * Blocks too large for the memory, and everything that is not sound, still
+ * travel over the connection.
+ */
+#define AUBR_SHARED_MAGIC 0x4d535541u /* the bytes "AUSM" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t capacity;    /* frames per channel that fit */
+    uint32_t channels;    /* channels each way that fit */
+    uint32_t requestSeq;  /* raised by the stand-in when a block is ready */
+    uint32_t replySeq;    /* set to requestSeq by the helper when the answer is ready */
+    uint32_t frames;      /* the block: its length, */
+    uint32_t inputs;      /* how many channels go in, */
+    uint32_t outputs;     /* and how many are wanted back */
+    uint32_t status;      /* 0 = the answer is the plugin's sound */
+    uint32_t helperAwake; /* 1 while the helper watches requestSeq, 0 while it waits on the connection */
+    uint32_t reserved[6];
+    /* then float in[channels][capacity], then float out[channels][capacity] */
+} AubrShared;
+
+typedef struct {
+    uint32_t bytes; /* size of the whole file */
+    char path[252]; /* where it is, as the Mac names it */
+} AubrShareReply;
 
 #endif

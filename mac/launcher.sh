@@ -310,6 +310,16 @@ option_key_held() {
 # ----------------------------------------------------------------------------
 
 # Keep the logs of the last five runs instead of overwriting them.
+# Starts a log anew and keeps what the run before wrote, as NAME.1.log. After
+# a freeze the app gets opened again before anyone reads why it froze.
+start_log() {
+    local file="$LOG_DIR/$1.log"
+    if [ -s "$file" ]; then
+        mv -f "$file" "$LOG_DIR/$1.1.log"
+    fi
+    : >"$file"
+}
+
 rotate_logs() {
     local i
     rm -f "$LOG_DIR/wine.5.log"
@@ -401,6 +411,13 @@ EOF
         # menus, files from Finder). It never writes file names.
         printf '\n=== Inside Audition (last run) ===\n'
         tail -n 45 "$LOG_DIR/shim.log" 2>/dev/null | cut -c1-200
+        # Plugins that were slow, stuck or failed, by name, and how long sound
+        # took to go through them: from this run and from the one before,
+        # because after a freeze the app has usually been opened again.
+        printf '\n=== Plugins: timings and trouble (the run before, then this one) ===\n'
+        cat "$LOG_DIR/bridge.1.log" "$LOG_DIR/bridge-audition.1.log" "$LOG_DIR/bridge.log" "$LOG_DIR/bridge-audition.log" 2>/dev/null |
+            grep -E 'stuck|slow|cannot|could not|no answer|went away|given up|ended|audio:|sound stopped|closing:|took [0-9.]+ ms|opened' |
+            tail -n 50 | cut -c1-230
         # Audition's menus by name, with how many items each holds. Items are
         # named only where the app looks for a command by its name; recent
         # files and plugin names stay out of this summary.
@@ -796,25 +813,61 @@ start_bridge() {
         log "bridge: not part of this build, or Audition is not imported yet"
         return 0
     fi
-    : >"$LOG_DIR/bridge.log"
+    start_log bridge
+    start_log bridge-audition
     generate_standins auto >/dev/null || progress_stop
     register_vst_folder
     export AUBRIDGE_PORT="$BRIDGE_PORT"
+    # What the stand-ins inside Audition did and how long it took, to read
+    # beside what the helper did (bridge.log). Both carry the time of day.
+    export AUBRIDGE_LOG="$(to_z "$LOG_DIR/bridge-audition.log")"
     # By default Audition's own effect dialog is hidden while a plugin's window
     # is up, because that window has its own Preview, Cancel and OK.
     if [ -f "$DATA_DIR/.keep-plugin-dialog" ]; then
         export AUBRIDGE_KEEP_DIALOG=1
     fi
-    # The helper ends by itself when the app's main process ($PPID) has gone.
-    # A plugin's window belongs to the helper. Named like the session (see
-    # name_session), the menu bar keeps saying AuditionM while such a window
-    # is in front, instead of the helper's file name.
-    if [ -x "$SESSION_EXE" ]; then
-        CFProcessPath="$SESSION_EXE" "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$PPID" >>"$LOG_DIR/bridge.log" 2>&1 &
-    else
-        "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$PPID" >>"$LOG_DIR/bridge.log" 2>&1 &
+    # The small "Applying ..." notice while an effect is worked into the sound.
+    if [ -f "$DATA_DIR/.no-plugin-notice" ]; then
+        export AUBRIDGE_NO_NOTICE=1
     fi
+    keep_helper_running </dev/null >/dev/null 2>&1 &
     log "bridge: helper started on port $BRIDGE_PORT"
+}
+
+# Runs the plugin helper, and starts it again if it ends while the app is
+# still open. A plugin can take the helper down with it, and the helper ends
+# itself when a plugin holds it for good; either way the other plugins must
+# not stay dead for the rest of the session. The helper ends by itself, with
+# status 0, when the app's main process ($PPID) has gone.
+#
+# A plugin's window belongs to the helper. Named like the session (see
+# name_session), the menu bar keeps saying AuditionM while such a window is in
+# front, instead of the helper's file name.
+keep_helper_running() {
+    local app="$PPID" began status quick=0
+    while :; do
+        began="$(date +%s)"
+        if [ -x "$SESSION_EXE" ]; then
+            CFProcessPath="$SESSION_EXE" "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$app" >>"$LOG_DIR/bridge.log" 2>&1
+        else
+            "$BRIDGE_HOST" --port "$BRIDGE_PORT" --exit-with "$app" >>"$LOG_DIR/bridge.log" 2>&1
+        fi
+        status=$?
+        [ "$status" = "0" ] && return 0
+        kill -0 "$app" 2>/dev/null || return 0
+        log "bridge: the plugin helper ended (status $status); starting it again"
+        printf '%s the helper ended (status %s) and was started again\n' "$(date '+%H:%M:%S')" "$status" >>"$LOG_DIR/bridge.log"
+        if [ $(($(date +%s) - began)) -lt 10 ]; then
+            quick=$((quick + 1))
+        else
+            quick=0
+        fi
+        if [ "$quick" -ge 4 ]; then
+            log "bridge: the plugin helper keeps ending at once; it is not started again"
+            return 1
+        fi
+        sleep 1
+    done
 }
 
 # ----------------------------------------------------------------------------
@@ -1172,7 +1225,7 @@ prepare_shim() {
     if ! cmp -s "$SHIM_DLL" "$SYS32/auditionm.dll"; then
         cp "$SHIM_DLL" "$SYS32/auditionm.dll" || return 1
     fi
-    : >"$LOG_DIR/shim.log"
+    start_log shim
     export AUDITIONM_SHIM_LOG="$(to_z "$LOG_DIR/shim.log")"
     # What the shim read from the program's menu bar, for problem reports.
     export AUDITIONM_MENU_DUMP="$(to_z "$LOG_DIR/menu.log")"
