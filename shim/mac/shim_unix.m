@@ -595,6 +595,14 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
         }
         [result addObject:group];
     }
+    {
+        /* The makers themselves, should there be more of them than fit beside what else the menu holds. */
+        NSUInteger fit = rows_that_fit();
+        NSUInteger room = rest.count + 1 < fit / 2 ? fit - rest.count - 1 : fit / 2;
+        if (result.count > room) {
+            [result setArray:[self parts:result firsts:makers lasts:makers fit:room depth:0]];
+        }
+    }
     if (rest.count > 0) {
         AMNode *line = [[AMNode alloc] init];
         line.flags = SHIM_ITEM_SEPARATOR;

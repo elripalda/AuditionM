@@ -320,23 +320,29 @@ BETA="menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST"
 ROWS="$(sed -n 's/.*in parts of at most \([0-9]*\).*/\1/p' "$T/run.log" | tail -n 1)"
 echo "    rows that fit a menu on this screen: $ROWS"
 echo "    under Beta Sound: $(ui "get name of every menu item of $BETA" | cut -c1-330)"
-# Every plugin of a maker, and the longest menu anywhere below the maker: menu after menu, each
-# either a menu of parts or a menu of plugins.
-# (Plain words such as "plugins" mean something to System Events, hence the odd names.)
-MEASURED="$(ui_script "set menusToVisit to {$BETA}
-set leafTotal to 0
-set longestMenu to 0
-repeat while (count of menusToVisit) > 0
-    set thisMenu to item 1 of menusToVisit
-    set menusToVisit to rest of menusToVisit
-    set itemTotal to count of menu items of thisMenu
-    if itemTotal > longestMenu then set longestMenu to itemTotal
-    if itemTotal > 0 and (exists menu 1 of menu item 1 of thisMenu) then
-        repeat with i from 1 to itemTotal
-            set end of menusToVisit to (menu 1 of menu item i of thisMenu)
-        end repeat
+# Every plugin of a maker, and the longest menu anywhere below the maker. A maker's menu holds
+# plugins, or parts that hold plugins, or parts of parts. Every menu is named in full each time:
+# a menu kept in a variable is remembered as belonging to "the process called AuditionM", and
+# there are two of those (the app's native part has no menu bar). And plain words such as
+# "plugins" mean something to System Events, hence the odd names.
+MEASURED="$(ui_script "set leafTotal to 0
+set topTotal to count of menu items of $BETA
+set longestMenu to topTotal
+repeat with i from 1 to topTotal
+    if exists menu 1 of menu item i of $BETA then
+        set midTotal to count of menu items of menu 1 of menu item i of $BETA
+        if midTotal > longestMenu then set longestMenu to midTotal
+        if exists menu 1 of menu item 1 of menu 1 of menu item i of $BETA then
+            repeat with j from 1 to midTotal
+                set lowTotal to count of menu items of menu 1 of menu item j of menu 1 of menu item i of $BETA
+                if lowTotal > longestMenu then set longestMenu to lowTotal
+                set leafTotal to leafTotal + lowTotal
+            end repeat
+        else
+            set leafTotal to leafTotal + midTotal
+        end if
     else
-        set leafTotal to leafTotal + itemTotal
+        set leafTotal to leafTotal + 1
     end if
 end repeat
 return (leafTotal as text) & \" plugins, longest menu \" & (longestMenu as text)")" || {
@@ -349,19 +355,24 @@ echo "    Beta Sound: $MEASURED"
 # A plugin, wherever below a maker it is: chosen through the Mac menu, as a person would.
 choose_plugin() {
     local said
-    said="$(ui_script "set menusToVisit to {$2}
-repeat while (count of menusToVisit) > 0
-    set thisMenu to item 1 of menusToVisit
-    set menusToVisit to rest of menusToVisit
-    if exists menu item \"$1\" of thisMenu then
-        click menu item \"$1\" of thisMenu
-        return \"chosen\"
-    end if
-    set itemTotal to count of menu items of thisMenu
-    if itemTotal > 0 and (exists menu 1 of menu item 1 of thisMenu) then
-        repeat with i from 1 to itemTotal
-            set end of menusToVisit to (menu 1 of menu item i of thisMenu)
-        end repeat
+    said="$(ui_script "if exists menu item \"$1\" of $2 then
+    click menu item \"$1\" of $2
+    return \"chosen\"
+end if
+repeat with i from 1 to (count of menu items of $2)
+    if exists menu 1 of menu item i of $2 then
+        if exists menu item \"$1\" of menu 1 of menu item i of $2 then
+            click menu item \"$1\" of menu 1 of menu item i of $2
+            return \"chosen\"
+        end if
+        if exists menu 1 of menu item 1 of menu 1 of menu item i of $2 then
+            repeat with j from 1 to (count of menu items of menu 1 of menu item i of $2)
+                if exists menu item \"$1\" of menu 1 of menu item j of menu 1 of menu item i of $2 then
+                    click menu item \"$1\" of menu 1 of menu item j of menu 1 of menu item i of $2
+                    return \"chosen\"
+                end if
+            end repeat
+        end if
     end if
 end repeat
 return \"not found\"")" || true
