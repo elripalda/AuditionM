@@ -324,9 +324,10 @@ Mac menu bar with no strip left in the window, the title bar colour, plugin
 windows, and audio through third-party plugins. With rc2: plugins by maker
 in the Mac menu bar, plugins "faster", and the plugin that froze rc1 working.
 With rc3: the lists in parts and autosave working, and Audition's own icon
-as the running Dock tile (fixed for 1.0). Not yet clearly reported on: the Mac
-file window, right-click menus, files from Finder (possibly confirmed, see
-"Road to 1.0"), the fonts, and everything added for 1.0. The stand-in program now lists plugins the way
+as the running Dock tile (fixed for 1.0). With the v1.0.0 draft the owner
+confirmed right-click menus, opening from Finder, and setup from Adobe's
+installer, and reported everything working well enough to publish. Not
+reported on one by one: the Mac file window, the fonts, Sharper Text. The stand-in program now lists plugins the way
 Audition was seen to (`MENUAPP_AUDITION_STYLE=1`).
 
 ## Plugin bridge (`bridge/`)
@@ -502,9 +503,9 @@ not open. `--check-package` answers 6 for an installer source.
 Tested with a stand-in installer (`mac/test/standin-setup.c`) on an `.iso`
 made with `hdiutil makehybrid` in the smoke test: it checks it was started
 from a CD drive, reads a file from its disc, and writes a placeholder
-Audition.exe and a registry value. Not yet tried with Adobe's installer of
-2004, which may need things the stand-in does not (InstallShield, a reboot
-request, a second disc). The transfer package stays the way known to work.
+Audition.exe and a registry value. The owner set up from Adobe's own
+installer with the v1.0.0 draft and it worked, so the README now gives it as
+the main way; the transfer package is the alternative.
 
 ## On a user's Mac
 
@@ -619,8 +620,8 @@ Mac app, with every Mac plugin reachable and no visible trace of Wine.
    Recent Plugins, recent files in the Dock menu, Sharper Text, setup from
    Adobe's installer or disc, and the audit above. The owner's words about
    right-click menus and opening from Finder ("max out right click menus,
-   double clicking the sound session finder") were read as those working,
-   but that is not certain; ask.
+   double clicking the sound session finder") were read as those working;
+   the owner later confirmed both, and the installer route, on 1.0.
 8. Then: one Dock tile (see "Known behaviour and gaps"), autosave of
    sessions, a plugin manager for single plugins.
 9. For 1.1, asked for by the owner: the setup windows in other languages
@@ -638,7 +639,11 @@ Mac app, with every Mac plugin reachable and no visible trace of Wine.
    are placed by hand.
 
 Wine is LGPL: its name may disappear from everyday use, but the credits
-(About window, README) must keep naming it and where its source is.
+(About window, README) must keep naming it and where its source is. The
+project's own code is under the MIT licence (`LICENSE`), the owner's choice
+for 1.0. The README's pictures are in `docs/screenshots/`, taken from the
+pictures workflow (our own windows) and the shim test (the stand-in
+program); no picture of Adobe's own windows goes in the repository.
 
 ## Working conventions
 
