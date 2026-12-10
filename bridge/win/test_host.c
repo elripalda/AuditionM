@@ -70,6 +70,43 @@ static double tone_gain(AEffect *fx, double hz, double rate, int adding) {
     return inSum > 0 ? sqrt(outSum / inSum) : 0;
 }
 
+/*
+ * How long one block of sound takes to go to the Audio Unit and come back, for
+ * several block sizes. Apple's filter does next to no work, so nearly all of
+ * this is the trip itself, which is what the numbers are for: they say how
+ * much of applying an effect is spent on the way rather than in the plugin.
+ */
+#define SPEED_MAX 8192
+static void speed(AEffect *fx, double rate) {
+    static float in[MAX_CH][SPEED_MAX], out[MAX_CH][SPEED_MAX];
+    static const int sizes[] = {64, 256, 1024, 4096, 8192};
+    float *ins[MAX_CH], *outs[MAX_CH];
+    LARGE_INTEGER frequency, before, after;
+    int ch, i, s;
+
+    for (ch = 0; ch < MAX_CH; ch++) {
+        ins[ch] = in[ch];
+        outs[ch] = out[ch];
+        for (i = 0; i < SPEED_MAX; i++) in[ch][i] = (float)(0.25 * sin(i * 0.05));
+    }
+    QueryPerformanceFrequency(&frequency);
+    fx->dispatcher(fx, FX_MAINS_CHANGED, 0, 1, NULL, 0);
+    for (s = 0; s < (int)(sizeof(sizes) / sizeof(sizes[0])); s++) {
+        int size = sizes[s], blocks = (int)(rate * 5.0 / size), block;
+        double ms;
+        fx->dispatcher(fx, FX_SET_BLOCK_SIZE, 0, size, NULL, 0);
+        fx->processReplacing(fx, ins, outs, size); /* the first one may set things up */
+        QueryPerformanceCounter(&before);
+        for (block = 0; block < blocks; block++) fx->processReplacing(fx, ins, outs, size);
+        QueryPerformanceCounter(&after);
+        ms = (double)(after.QuadPart - before.QuadPart) * 1000.0 / (double)frequency.QuadPart;
+        printf("SPEED block=%d blocks=%d total_ms=%.1f per_block_us=%.0f times_real_time=%.0f\n", size, blocks, ms,
+               ms * 1000.0 / blocks, ms > 0 ? (blocks * (double)size / rate) * 1000.0 / ms : 0.0);
+    }
+    fx->dispatcher(fx, FX_MAINS_CHANGED, 0, 0, NULL, 0);
+    fx->dispatcher(fx, FX_SET_BLOCK_SIZE, 0, BLOCK, NULL, 0);
+}
+
 /* A pretend host dialog that just counts which of its buttons get pressed. */
 static int g_okClicks, g_cancelClicks, g_previewClicks;
 
@@ -183,6 +220,8 @@ int main(int argc, char **argv) {
         printf("FAIL: adding variant gives a different result\n");
         failures++;
     }
+
+    speed(fx, rate);
 
     /* Opening the effect the way a host's dialog does: the plugin's own
        window should appear on the Mac side, and audio must still work after. */

@@ -16,7 +16,7 @@ on:
         default: macos-26
         type: string
       tests:
-        description: "Which tests to run: all, or shim for only the in-app shim test (quicker while working on it)."
+        description: "Which tests to run: all, or only one while working on it (quicker): shim for the in-app shim test, bridge for the plugin bridge test."
         default: all
         type: string
       draft:
@@ -75,7 +75,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Smoke test
-        if: ${{ github.event.inputs.tests != 'shim' }}
+        if: ${{ github.event.inputs.tests != 'shim' && github.event.inputs.tests != 'bridge' }}
         run: bash mac/ci-smoke-test.sh "dist/AuditionM.app"
 
       # Runs for releases too, so one build both tests and publishes.
@@ -84,6 +84,7 @@ jobs:
         run: bash bridge/ci-bridge-test.sh "dist/AuditionM.app"
 
       - name: In-app shim test
+        if: ${{ github.event.inputs.tests != 'bridge' }}
         run: bash shim/ci-shim-test.sh "dist/AuditionM.app"
 
       - name: Upload shim test pictures
@@ -95,7 +96,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload build
-        if: ${{ github.event.inputs.tests != 'shim' }}
+        if: ${{ github.event.inputs.tests != 'shim' && github.event.inputs.tests != 'bridge' }}
         uses: actions/upload-artifact@v4
         with:
           name: AuditionM-mac
@@ -106,7 +107,7 @@ jobs:
       # Always a draft: only the owner sees it, and a draft made from a manual
       # run has no tag in the repository until the owner publishes it.
       - name: Draft release
-        if: ${{ env.RELEASE_NAME != '' && github.event.inputs.tests != 'shim' }}
+        if: ${{ env.RELEASE_NAME != '' && github.event.inputs.tests != 'shim' && github.event.inputs.tests != 'bridge' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
