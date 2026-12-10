@@ -322,23 +322,24 @@ echo "    rows that fit a menu on this screen: $ROWS"
 echo "    under Beta Sound: $(ui "get name of every menu item of $BETA" | cut -c1-330)"
 # Every plugin of a maker, and the longest menu anywhere below the maker: menu after menu, each
 # either a menu of parts or a menu of plugins.
-MEASURED="$(ui_script "set waiting to {$BETA}
-set plugins to 0
-set longest to 0
-repeat while (count of waiting) > 0
-    set theMenu to item 1 of waiting
-    set waiting to rest of waiting
-    set n to count of menu items of theMenu
-    if n > longest then set longest to n
-    if n > 0 and (exists menu 1 of menu item 1 of theMenu) then
-        repeat with i from 1 to n
-            set end of waiting to (menu 1 of menu item i of theMenu)
+# (Plain words such as "plugins" mean something to System Events, hence the odd names.)
+MEASURED="$(ui_script "set menusToVisit to {$BETA}
+set leafTotal to 0
+set longestMenu to 0
+repeat while (count of menusToVisit) > 0
+    set thisMenu to item 1 of menusToVisit
+    set menusToVisit to rest of menusToVisit
+    set itemTotal to count of menu items of thisMenu
+    if itemTotal > longestMenu then set longestMenu to itemTotal
+    if itemTotal > 0 and (exists menu 1 of menu item 1 of thisMenu) then
+        repeat with i from 1 to itemTotal
+            set end of menusToVisit to (menu 1 of menu item i of thisMenu)
         end repeat
     else
-        set plugins to plugins + n
+        set leafTotal to leafTotal + itemTotal
     end if
 end repeat
-return (plugins as text) & \" plugins, longest menu \" & (longest as text)")" || {
+return (leafTotal as text) & \" plugins, longest menu \" & (longestMenu as text)")" || {
     echo "    System Events said: $MEASURED"
     exit 1
 }
@@ -348,18 +349,18 @@ echo "    Beta Sound: $MEASURED"
 # A plugin, wherever below a maker it is: chosen through the Mac menu, as a person would.
 choose_plugin() {
     local said
-    said="$(ui_script "set waiting to {$2}
-repeat while (count of waiting) > 0
-    set theMenu to item 1 of waiting
-    set waiting to rest of waiting
-    if exists menu item \"$1\" of theMenu then
-        click menu item \"$1\" of theMenu
+    said="$(ui_script "set menusToVisit to {$2}
+repeat while (count of menusToVisit) > 0
+    set thisMenu to item 1 of menusToVisit
+    set menusToVisit to rest of menusToVisit
+    if exists menu item \"$1\" of thisMenu then
+        click menu item \"$1\" of thisMenu
         return \"chosen\"
     end if
-    set n to count of menu items of theMenu
-    if n > 0 and (exists menu 1 of menu item 1 of theMenu) then
-        repeat with i from 1 to n
-            set end of waiting to (menu 1 of menu item i of theMenu)
+    set itemTotal to count of menu items of thisMenu
+    if itemTotal > 0 and (exists menu 1 of menu item 1 of thisMenu) then
+        repeat with i from 1 to itemTotal
+            set end of menusToVisit to (menu 1 of menu item i of thisMenu)
         end repeat
     end if
 end repeat
