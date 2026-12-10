@@ -1,9 +1,14 @@
 name: Build Mac app
 
 on:
+  # A push that changes only documents does not start a build. Tags start
+  # nothing: publishing a draft release makes a tag, and that must not build
+  # the same thing a second time.
   push:
     branches: [main]
-    tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
     inputs:
       runner:
@@ -41,9 +46,7 @@ jobs:
           DRAFT_NAME: ${{ github.event.inputs.draft }}
         run: |
           RELEASE=""
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            RELEASE="$GITHUB_REF_NAME"
-          elif [ -n "$DRAFT_NAME" ]; then
+          if [ -n "$DRAFT_NAME" ]; then
             if [[ ! "$DRAFT_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
               echo "::error::A draft's name looks like v1.0.0 or v1.0.0-rc1."
               exit 1

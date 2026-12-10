@@ -370,9 +370,9 @@ if wait_for '^LAYOUT' "$T/app.log" 60; then
     screencapture -x "$SHOTS/8-as-the-app-itself.png"
     echo "    menu bar: $(ui 'get name of every menu bar item of menu bar 1' 2>&1 | cut -c1-120)"
     lsappinfo list 2>/dev/null | grep -A3 '"AuditionM"' | grep -E 'ASN|bundle path' | cut -c1-170 | sed 's/^/    /'
-    # Also being tried: the Dock with macOS 26's dark icon style, to see the
-    # icon's dark look where it is used. The setting's name is a guess; if it
-    # is wrong the picture simply shows the usual icons.
+    # The Dock with macOS 26's dark icon style, to see the icon's dark look
+    # where it is used. On an older system the setting does nothing and the
+    # picture shows the usual icons.
     defaults write -g AppleIconAppearanceTheme -string RegularDark 2>/dev/null
     killall Dock 2>/dev/null
     sleep 6

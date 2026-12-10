@@ -337,11 +337,12 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
   `gh workflow run build.yml --ref main -f draft=v1.0.0-rc1` builds, tests
   and makes a draft release of that name, which only the owner can see and
   download (signed in to GitHub). A draft made this way has no tag in the
-  repository. Do not push tags: a tag is public the moment it is pushed, even
-  though the workflow would also only make a draft from it. Nothing is public
-  yet by the owner's choice: the first public release is to be a deliberate
-  one, published by the owner or on their word. Earlier public test releases
-  and their tags were removed.
+  repository; GitHub makes the tag when the owner publishes the draft, and
+  the workflow does not start for tags. Do not push tags: a tag is public the
+  moment it is pushed. Nothing is public yet by the owner's choice: the first
+  public release is to be a deliberate one, published by the owner or on
+  their word. Earlier public test releases and their tags were removed.
+  The first draft for the owner to try is `v1.0.0-rc1`, built from `ac54ed1`.
 - GitHub allows 5000 API requests an hour per account, and other tools using
   the same account draw on it too. Watch builds sparingly: one request a
   minute, never `gh run watch`. When a call is refused, wait for the reset.
@@ -356,7 +357,12 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
   uploads the pictures as the `icon-previews` artifact. On macOS 26 the Dock
   follows System Settings > Appearance > Icon & widget style (Default, Dark,
   Clear, Tinted), not dark mode alone: with Default, Apple's own icons stay
-  light in dark mode too, and so does this one.
+  light in dark mode too, and so does this one. That setting is
+  `AppleIconAppearanceTheme` in the global defaults (`RegularDark` for Dark;
+  the Dock has to be restarted to pick it up); the shim test switches it for
+  one picture, `9-dark-icon-style.png`, where the app's tile is seen dark
+  among Apple's dark icons.
+- A push that changes only documents does not start a build.
 - Every app change costs a user a 300 MB download and a reinstall. Batch
   fixes, and get diagnostic data before building when one command can give it.
 - Commands typed into a shell heredoc have had doubled backslashes halved on
