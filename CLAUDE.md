@@ -623,6 +623,19 @@ Mac app, with every Mac plugin reachable and no visible trace of Wine.
    but that is not certain; ask.
 8. Then: one Dock tile (see "Known behaviour and gaps"), autosave of
    sessions, a plugin manager for single plugins.
+9. For 1.1, asked for by the owner: the setup windows in other languages
+   (setup form, progress steps, launch splash only; languages not chosen
+   yet), following the Mac's language setting, English where untranslated.
+   What needs it: the text in `AMSetup.m` and `AMSplash.m`; the "Setting up
+   AuditionM" heading, which is a picture (`settingup-white`, EB Garamond,
+   which has no Japanese or Chinese); the `setup-error` lines the launcher
+   sends (about ten, near `ui_send phase`), which the native part could look
+   up by their English text; the splash's status words in `AMApp.m`
+   (`shortStatus:`, "Plugins: %ld of %ld"); and `NSMicrophoneUsageDescription`
+   (an `InfoPlist.strings` per language). `build.sh` copies no `.lproj` yet.
+   The pictures workflow can take each window per language with
+   `-AppleLanguages`; check them for text that no longer fits, since views
+   are placed by hand.
 
 Wine is LGPL: its name may disappear from everyday use, but the credits
 (About window, README) must keep naming it and where its source is.
