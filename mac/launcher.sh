@@ -407,6 +407,15 @@ EOF
         grep -E 'err:|Unhandled|code=c00|EXCEPTION' "$LOG_DIR/wine.log" 2>/dev/null | tail -n 25 | cut -c1-200
         printf '\n=== Wine log: last lines ===\n'
         tail -n 12 "$LOG_DIR/wine.log" 2>/dev/null | cut -c1-200
+        # How much was written says how much work the logging itself is: faults
+        # that Audition deals with by itself are each noted in full.
+        printf '\n=== Size of the logs ===\n'
+        printf 'wine.log: %s lines, %s faults noted\n' "$(wc -l <"$LOG_DIR/wine.log" 2>/dev/null | tr -d ' ')" \
+            "$(grep -c 'seh:dispatch_exception' "$LOG_DIR/wine.log" 2>/dev/null)"
+        # When each part of the last start happened.
+        printf '\n=== Last start, step by step ===\n'
+        grep -E 'launcher start|plugin list looked at|helper started|starting Audition|in-app shim' "$LOG_DIR/launcher.log" 2>/dev/null | tail -n 6 | cut -c1-160
+        grep -E 'started, Mac half|main window .* attached|menu bar: ' "$LOG_DIR/shim.log" 2>/dev/null | head -n 3 | cut -c1-160
         # What the part inside Audition did (menus, file window, right-click
         # menus, files from Finder). It never writes file names.
         printf '\n=== Inside Audition (last run) ===\n'
