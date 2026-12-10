@@ -127,8 +127,10 @@ What it does:
   each named after the first and last name in it like a dictionary's guide
   words ("1176 – Avalon"). Cuts are moved a few names to where neighbouring
   names differ most; what every name starts with ("UADx ") is left out of the
-  part names; more parts than fit come in parts themselves
-  (`inParts:` in the Mac half).
+  part names; more parts than fit come in parts themselves, and so do the
+  makers if there are more of them than fit (`inParts:` and `parts:` in the
+  Mac half). GitHub's Mac has a 1024 by 768 screen, where 24 rows fit, so the
+  test's 600 plugins of one maker come as parts of parts.
 - **The app's own entries** in the AuditionM menu, after the program's
   Settings: "Plugins..." (choose makers; the launcher rebuilds the stand-ins
   and the running Audition is told to refresh its list), "Options" (ticks that
@@ -206,8 +208,11 @@ What it does:
   saved" mark. "Idle" means all of: main window shown, enabled and answering
   from its outermost loop (it is asked where on its stack it answers from; a
   command of its own, a dialog or a menu shows as hundreds of bytes deeper:
-  2344 on Windows 11 in the stand-in's work loop); nobody at mouse or keyboard
-  for three seconds; no sound played or recorded (jumps of the second kind at
+  in the stand-in's work loop 2344 on Windows 11 and 2176 under the pinned
+  Wine, against 0 when idle; more than 256 counts as busy); nobody at mouse
+  or keyboard for three seconds (the time Windows gives for the last touch is
+  on the Wine server's clock, so it is only watched for change, never
+  compared with the program's own); no sound played or recorded (jumps of the second kind at
   winmm's `waveOutWrite`, `waveInAddBuffer` and the `waveIn` start and stop
   functions; DirectSound is not watched); the command not greyed after the
   program was told its menu is about to show. A copy is made only when
@@ -267,7 +272,14 @@ Testing it:
   `shim/ci-shim-test.sh` starts the stand-in program through
   `--shim-run`, reads and clicks the Mac menu bar with System Events, and
   uploads screenshots as the `shim-shots` artifact. Dispatch with
-  `-f tests=shim` to run only this test.
+  `-f tests=shim` to run only this test. Two things about AppleScript there
+  cost a run each: plain words can mean something to System Events
+  (`plugins` is one), and a menu kept in a variable is remembered as
+  belonging to "the process called AuditionM", of which there are two (the
+  native part has no menu bar), so every menu is named in full each time,
+  inside the `tell` that picks the process by `background only is false`.
+  The test also photographs a dialog in every font choice
+  (`font-*.png`).
 
 Seen with Audition itself on the owner's Mac (1.0.0-rc1): the menus in the
 Mac menu bar with no strip left in the window, the title bar colour, plugin
