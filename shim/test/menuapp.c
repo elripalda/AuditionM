@@ -31,6 +31,9 @@
  *                     out like an effect's settings, for pictures of fonts
  *   MENUAPP_WORK_SECONDS how long Edit > Work for a While is busy (default 8)
  *   MENUAPP_PLAY_SECONDS how long Edit > Play for a While plays (default 8)
+ *   MENUAPP_SCRIPT    commands to choose by itself, as "seconds:command"
+ *                     separated by spaces ("3:304 20:305"), for tests on a
+ *                     PC where nobody clicks its menus
  *
  * Like Audition, it takes files dropped on its window.
  */
@@ -67,6 +70,7 @@
 #define TIMER_QUIT 2
 #define TIMER_PLAY 3
 #define TIMER_DIALOG 4
+#define TIMER_SCRIPT 5
 
 /* The colour the window paints itself, so the title bar test knows what to expect. */
 #define WINDOW_COLOUR RGB(0x46, 0x60, 0x74)
@@ -80,6 +84,13 @@ static int changes;                  /* how often it was changed */
 static char last_save_dir[MAX_PATH]; /* where the last save went: the next save window starts there */
 static DWORD play_until;
 static int play_calls;
+static struct {
+    DWORD after_ms;
+    UINT id;
+    BOOL done;
+} script[40];
+static int script_steps;
+static DWORD started_at;
 
 static void note(const char *format, ...) {
     char line[1500];
@@ -351,6 +362,41 @@ static void play_a_block(HWND hwnd) {
     }
 }
 
+/* MENUAPP_SCRIPT: commands the program chooses by itself, each at its time. */
+static void read_script(void) {
+    char text[600], *at = text;
+
+    if (GetEnvironmentVariableA("MENUAPP_SCRIPT", text, sizeof(text)) == 0) {
+        return;
+    }
+    while (*at && script_steps < (int)(sizeof(script) / sizeof(script[0]))) {
+        char *colon = strchr(at, ':');
+        if (colon == NULL) {
+            break;
+        }
+        script[script_steps].after_ms = (DWORD)atoi(at) * 1000;
+        script[script_steps].id = (UINT)atoi(colon + 1);
+        script_steps++;
+        at = strchr(colon, ' ');
+        if (at == NULL) {
+            break;
+        }
+        at++;
+    }
+}
+
+static void run_script(HWND hwnd) {
+    DWORD passed = GetTickCount() - started_at;
+    int i;
+
+    for (i = 0; i < script_steps; i++) {
+        if (!script[i].done && passed >= script[i].after_ms) {
+            script[i].done = TRUE;
+            PostMessageA(hwnd, WM_COMMAND, MAKEWPARAM(script[i].id, 0), 0);
+        }
+    }
+}
+
 /* A font asked for the way a dialog of 2004 asks, and what came of it. */
 static void note_font(HWND hwnd) {
     HFONT font = CreateFontA(-11, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "MS Sans Serif");
@@ -583,6 +629,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
                 note_layout(hwnd);
             } else if (wparam == TIMER_PLAY) {
                 play_a_block(hwnd);
+            } else if (wparam == TIMER_SCRIPT) {
+                run_script(hwnd);
             } else if (wparam == TIMER_DIALOG) {
                 KillTimer(hwnd, TIMER_DIALOG);
                 show_dialog(hwnd);
@@ -653,6 +701,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     show_title(hwnd);
     if (env_number("MENUAPP_SHOW_DIALOG", 0)) {
         SetTimer(hwnd, TIMER_DIALOG, 2000, NULL);
+    }
+    started_at = GetTickCount();
+    read_script();
+    if (script_steps > 0) {
+        SetTimer(hwnd, TIMER_SCRIPT, 250, NULL);
     }
     note("START");
     note("ARGUMENTS %s", command_line);

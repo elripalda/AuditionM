@@ -27,6 +27,7 @@ enum shim_call {
     SHIM_CALL_OPEN_CANCEL,
     SHIM_CALL_POPUP_BEGIN,
     SHIM_CALL_POPUP_POLL,
+    SHIM_CALL_AUTOSAVE,
     SHIM_CALL_COUNT
 };
 
@@ -159,5 +160,29 @@ struct shim_popup_poll {
     uint32_t command; /* out: the command of the chosen item, 0 if none */
     uint32_t reserved;
 };
+
+/*
+ * Autosave: the program's own Save Copy As, chosen for the person every few
+ * minutes while the program is idle (shim/win/autosave.c). Every few seconds
+ * the Windows half says where it stands, for the AuditionM menu to show, and
+ * hears what is set there: the Mac half reads the files that menu writes.
+ */
+struct shim_autosave {
+    uint32_t state;    /* in:  SHIM_AUTOSAVE_* */
+    uint32_t copies;   /* in:  copies kept since the program started */
+    uint32_t last_age; /* in:  seconds since the last copy was made; 0xFFFFFFFF if none yet */
+    uint32_t folder;   /* in:  address of room for the autosave folder, a Mac path */
+    uint32_t capacity; /* in:  size of that room in bytes */
+    uint32_t minutes;  /* out: how often; 0 = off */
+    uint32_t keep;     /* out: how many copies of one sound are kept */
+    uint32_t length;   /* out: bytes of the folder's path written; 0 if it could not be made or did not fit */
+};
+
+#define SHIM_AUTOSAVE_OFF 0
+#define SHIM_AUTOSAVE_WATCHING 1    /* on: the next copy is made when it is due and something was changed */
+#define SHIM_AUTOSAVE_HELD 2        /* a copy is due, waiting for the program to be idle */
+#define SHIM_AUTOSAVE_NO_COMMAND 3  /* nothing to copy here: this view of the program has no Save Copy As */
+#define SHIM_AUTOSAVE_UNAVAILABLE 4 /* cannot work in this setup */
+#define SHIM_AUTOSAVE_STOPPED 5     /* gave up after failed tries */
 
 #endif

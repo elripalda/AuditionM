@@ -1285,12 +1285,17 @@ prepare_shim() {
     if [ -f "$DATA_DIR/.classic-popup-menus" ]; then
         export AUDITIONM_CLASSIC_POPUPS=1
     fi
-    # Bold text in dialogs and lists (Options > Font > Bold). Which font is a
-    # matter of Wine's settings (set_font); its weight is not, so the shim
-    # asks for bold in the program's place.
+    # A font chosen by name under Options > Font, and Bold. Wine's settings
+    # (set_font) only reach names that are no fonts of their own; the fonts a
+    # 2004 dialog asks for are, so the shim asks for the chosen font in the
+    # program's place. "modern" and "classic" are the two states from before
+    # there was a choice of fonts, and stay as they were.
+    case "$(head -n 1 "$DATA_DIR/.font-choice" 2>/dev/null)" in
+        modern | classic | '') ;;
+        *) export AUDITIONM_FONT_FACE="$(head -n 1 "$DATA_DIR/.font-choice")" ;;
+    esac
     if [ -f "$DATA_DIR/.font-bold" ]; then
         export AUDITIONM_FONT_BOLD=1
-        export AUDITIONM_FONT_FACE="$(font_family "$(head -n 1 "$DATA_DIR/.font-choice" 2>/dev/null)")"
     fi
     # Files opened from Finder while Audition runs arrive as requests in this
     # folder. One made in the last two minutes may be for this start (a sound

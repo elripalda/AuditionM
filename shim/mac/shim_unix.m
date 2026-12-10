@@ -189,6 +189,7 @@ static BOOL isMine(NSMenuItem *item) {
 @interface AMShim (Own)
 - (BOOL)addOwnEntriesTo:(NSMenu *)appMenu at:(NSInteger)index;
 - (BOOL)refreshOwnMenu:(NSMenu *)menu;
+- (void)refreshAutosaveMenu;
 @end
 
 @implementation AMShim
@@ -454,23 +455,20 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
     return shared;
 }
 
-/* `items` (sorted by name) as they are if they fit a menu, else as submenus of parts that fit. */
-- (NSMutableArray<AMNode *> *)inParts:(NSMutableArray<AMNode *> *)items {
-    NSUInteger fit = rows_that_fit(), count = items.count;
-    if (count <= fit) {
-        return items;
-    }
-
-    /* The names the parts are called after: without dots, and without what all of them start with. */
-    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
-    for (AMNode *item in items) {
-        [names addObject:without_dots(item.title)];
-    }
-    NSUInteger skip = shared_start(names);
-    for (NSUInteger i = 0; skip > 0 && i < count; i++) {
-        if (names[i].length > skip) {
-            names[i] = [names[i] substringFromIndex:skip];
-        }
+/*
+ * `nodes` in parts of at most `fit`. firsts[i] and lasts[i] are the first and
+ * the last name that nodes[i] stands for: the same name for a plugin, a range
+ * for a part. If there are more parts than fit a menu, the parts are put in
+ * parts themselves.
+ */
+- (NSMutableArray<AMNode *> *)parts:(NSArray<AMNode *> *)nodes
+                             firsts:(NSArray<NSString *> *)firsts
+                              lasts:(NSArray<NSString *> *)lasts
+                                fit:(NSUInteger)fit
+                              depth:(int)depth {
+    NSUInteger count = nodes.count;
+    if (count <= fit || depth > 4) {
+        return [nodes mutableCopy];
     }
 
     /*
@@ -489,7 +487,7 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
         NSUInteger from = MAX(nominal > reach ? nominal - reach : (NSUInteger)1, cuts.lastObject.unsignedIntegerValue + 1);
         NSUInteger to = MIN(nominal + reach, count - 1);
         for (NSUInteger j = from; j <= to; j++) {
-            NSUInteger at = first_difference(names[j - 1], names[j]);
+            NSUInteger at = first_difference(lasts[j - 1], firsts[j]);
             NSUInteger away = j > nominal ? j - nominal : nominal - j;
             if (at < bestAt || (at == bestAt && away < bestAway)) {
                 bestAt = at;
@@ -501,21 +499,46 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
     }
 
     NSMutableArray<AMNode *> *result = [NSMutableArray arrayWithCapacity:cuts.count];
+    NSMutableArray<NSString *> *resultFirsts = [NSMutableArray arrayWithCapacity:cuts.count];
+    NSMutableArray<NSString *> *resultLasts = [NSMutableArray arrayWithCapacity:cuts.count];
     for (NSUInteger p = 0; p < cuts.count; p++) {
         NSUInteger start = cuts[p].unsignedIntegerValue;
         NSUInteger end = p + 1 < cuts.count ? cuts[p + 1].unsignedIntegerValue : count; /* one past its last */
-        NSString *from = start == 0 ? guide_word(names[0], 0)
-                                    : guide_word(names[start], first_difference(names[start - 1], names[start]));
-        NSString *to = end == count ? guide_word(names[count - 1], 0)
-                                    : guide_word(names[end - 1], first_difference(names[end - 1], names[end]));
+        NSString *from = start == 0 ? guide_word(firsts[0], 0)
+                                    : guide_word(firsts[start], first_difference(lasts[start - 1], firsts[start]));
+        NSString *to = end == count ? guide_word(lasts[count - 1], 0)
+                                    : guide_word(lasts[end - 1], first_difference(lasts[end - 1], firsts[end]));
         AMNode *part = [[AMNode alloc] init];
         part.flags = SHIM_ITEM_SUBMENU;
         part.title = [from caseInsensitiveCompare:to] == NSOrderedSame ? from : [NSString stringWithFormat:@"%@ – %@", from, to];
         part.shortcut = @"";
-        part.children = [[items subarrayWithRange:NSMakeRange(start, end - start)] mutableCopy];
+        part.children = [[nodes subarrayWithRange:NSMakeRange(start, end - start)] mutableCopy];
         [result addObject:part];
+        [resultFirsts addObject:firsts[start]];
+        [resultLasts addObject:lasts[end - 1]];
     }
-    return result;
+    return [self parts:result firsts:resultFirsts lasts:resultLasts fit:fit depth:depth + 1];
+}
+
+/* `items` (sorted by name) as they are if they fit a menu, else as submenus of parts that fit. */
+- (NSMutableArray<AMNode *> *)inParts:(NSMutableArray<AMNode *> *)items {
+    NSUInteger fit = rows_that_fit(), count = items.count;
+    if (count <= fit) {
+        return items;
+    }
+
+    /* The names the parts are called after: without dots, and without what all of them start with. */
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
+    for (AMNode *item in items) {
+        [names addObject:without_dots(item.title)];
+    }
+    NSUInteger skip = shared_start(names);
+    for (NSUInteger i = 0; skip > 0 && i < count; i++) {
+        if (names[i].length > skip) {
+            names[i] = [names[i] substringFromIndex:skip];
+        }
+    }
+    return [self parts:items firsts:names lasts:names fit:fit depth:0];
 }
 
 - (void)groupPluginsIn:(NSMutableArray<AMNode *> *)items under:(NSString *)title {
@@ -1131,6 +1154,20 @@ static char kSwitchFileKey;   /* on a menu item: the switch file it stands for *
 static char kSwitchSenseKey;  /* on a menu item: @YES when it is ticked while the file is absent */
 static NSMenu *own_options;
 static NSMenu *own_fonts;
+static NSMenu *own_autosave;
+static NSMenuItem *autosave_status;
+
+/*
+ * Autosave (shim/win/autosave.c does the work). What is set lives in small
+ * files in the data folder, written from the menu here and read whenever the
+ * Windows half asks, every few seconds, so a change takes effect at once:
+ *   .autosave-minutes   how often; no file, or 0: off
+ *   .autosave-folder    where to; no file: "AuditionM Autosave" in Music
+ *   .autosave-keep      how many copies of one sound are kept (10)
+ */
+static pthread_mutex_t autosave_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t autosave_state, autosave_age = UINT32_MAX;
+static time_t autosave_told; /* when the Windows half last said where it stands */
 
 static NSString *folder_from(const char *variable) {
     const char *value = getenv(variable);
@@ -1138,6 +1175,32 @@ static NSString *folder_from(const char *variable) {
         return nil;
     }
     return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:value length:strlen(value)];
+}
+
+/* What a small settings file in the data folder says; nil if there is none. */
+static NSString *setting_named(NSString *name) {
+    NSString *folder = folder_from("AUDITIONM_DATA_DIR");
+    if (folder == nil) {
+        return nil;
+    }
+    NSString *text = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:name]
+                                               encoding:NSUTF8StringEncoding
+                                                  error:NULL];
+    text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return text.length > 0 ? text : nil;
+}
+
+static unsigned autosave_minutes(void) {
+    int minutes = setting_named(@".autosave-minutes").intValue;
+    return minutes > 0 && minutes <= 240 ? (unsigned)minutes : 0;
+}
+
+static NSString *autosave_folder(void) {
+    NSString *chosen = setting_named(@".autosave-folder");
+    if (chosen == nil) {
+        chosen = [NSHomeDirectory() stringByAppendingPathComponent:@"Music/AuditionM Autosave"];
+    }
+    return chosen.stringByStandardizingPath;
 }
 
 /* One line for the app's native part: run this launcher command. */
@@ -1194,17 +1257,18 @@ static BOOL ask_native_part(NSString *command) {
 
     /*
      * Fonts every Mac has. What is written to the file is the font's name as
-     * Windows programs know it; the launcher makes the 2004 dialog fonts
-     * stand for it. Bold is a switch of its own, so it goes with any of them.
+     * Windows programs know it, and the shim's Windows half has dialogs and
+     * lists drawn in it. "Standard" is how it was before there was a choice.
+     * Bold is a switch of its own, so it goes with any of them.
      */
     NSMenu *fonts = [[NSMenu alloc] initWithTitle:@"Font"];
     fonts.autoenablesItems = NO;
     fonts.delegate = self;
     for (NSArray<NSString *> *choice in @[
-             @[@"Lucida Grande (Modern)", @"modern"], @[@"Verdana (Wider)", @"Verdana"], @[@"Geneva", @"Geneva"],
-             @[@"Trebuchet", @"Trebuchet MS"], @[@"Helvetica Neue (Lighter)", @"Helvetica Neue"],
+             @[@"Standard", @"modern"], @[@"Lucida Grande", @"Lucida Grande"], @[@"Verdana (Wider)", @"Verdana"],
+             @[@"Geneva", @"Geneva"], @[@"Trebuchet", @"Trebuchet MS"], @[@"Helvetica Neue (Lighter)", @"Helvetica Neue"],
              @[@"DIN Alternate (Narrow, Always Bold)", @"DIN Alternate"],
-             @[@"Arial Rounded (Always Bold)", @"Arial Rounded MT Bold"], @[@"Classic (as in 2004)", @"classic"]
+             @[@"Arial Rounded (Always Bold)", @"Arial Rounded MT Bold"]
          ]) {
         NSMenuItem *item = [self ownItemTitled:choice[0] action:@selector(chooseFont:)];
         item.representedObject = choice[1];
@@ -1230,6 +1294,31 @@ static BOOL ask_native_part(NSString *command) {
     NSMenuItem *optionsItem = [[NSMenuItem alloc] initWithTitle:@"Options" action:NULL keyEquivalent:@""];
     optionsItem.submenu = options;
     [entries addObject:optionsItem];
+
+    NSMenu *autosave = [[NSMenu alloc] initWithTitle:@"Autosave"];
+    autosave.autoenablesItems = NO;
+    autosave.delegate = self;
+    for (NSNumber *minutes in @[ @0, @2, @5, @10, @15, @30 ]) {
+        NSString *title = minutes.intValue == 0 ? @"Off" : [NSString stringWithFormat:@"Every %d Minutes", minutes.intValue];
+        NSMenuItem *item = [self ownItemTitled:title action:@selector(chooseAutosave:)];
+        item.representedObject = minutes;
+        [autosave addItem:item];
+    }
+    [autosave addItem:[NSMenuItem separatorItem]];
+    [autosave addItem:[self ownItemTitled:@"Show the Autosave Folder" action:@selector(showAutosaveFolder:)]];
+    [autosave addItem:[NSMenuItem separatorItem]];
+    autosave_status = [[NSMenuItem alloc] initWithTitle:@"Autosave is off" action:NULL keyEquivalent:@""];
+    autosave_status.enabled = NO;
+    [autosave addItem:autosave_status];
+    for (NSString *line in @[ @"Copies of the sound being edited, made while Audition is idle", @"Sessions of many tracks are not copied yet" ]) {
+        NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:line action:NULL keyEquivalent:@""];
+        about.enabled = NO;
+        [autosave addItem:about];
+    }
+    own_autosave = autosave;
+    NSMenuItem *autosaveItem = [[NSMenuItem alloc] initWithTitle:@"Autosave" action:NULL keyEquivalent:@""];
+    autosaveItem.submenu = autosave;
+    [entries addObject:autosaveItem];
     if (native) {
         [entries addObject:[self ownItemTitled:@"Save a Problem Report…" action:@selector(saveReport:)]];
     }
@@ -1246,6 +1335,10 @@ static BOOL ask_native_part(NSString *command) {
 
 /* Ticks follow the files. Returns NO for a menu that is not one of these. */
 - (BOOL)refreshOwnMenu:(NSMenu *)menu {
+    if (menu != nil && menu == own_autosave) {
+        [self refreshAutosaveMenu];
+        return YES;
+    }
     if (menu == nil || (menu != own_options && menu != own_fonts)) {
         return NO;
     }
@@ -1305,6 +1398,74 @@ static BOOL ask_native_part(NSString *command) {
                                                   error:NULL];
     mac_log(@"font choice is now %@", choice);
     [self refreshOwnMenu:own_fonts];
+}
+
+/* The tick beside how often, and a line that says where autosave stands. */
+- (void)refreshAutosaveMenu {
+    if (own_autosave == nil) {
+        return;
+    }
+    unsigned minutes = autosave_minutes();
+    for (NSMenuItem *item in own_autosave.itemArray) {
+        NSNumber *choice = item.representedObject;
+        if ([choice isKindOfClass:[NSNumber class]]) {
+            item.state = choice.unsignedIntValue == minutes ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    }
+
+    pthread_mutex_lock(&autosave_lock);
+    uint32_t state = autosave_state, age = autosave_age;
+    time_t told = autosave_told;
+    pthread_mutex_unlock(&autosave_lock);
+
+    NSString *last = nil;
+    if (told != 0 && age != UINT32_MAX) {
+        NSDate *when = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)told - (NSTimeInterval)age];
+        last = [NSDateFormatter localizedStringFromDate:when dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle];
+    }
+    NSString *status;
+    if (minutes == 0) {
+        status = @"Autosave is off";
+    } else if (told == 0 || time(NULL) - told > 20 || state == SHIM_AUTOSAVE_OFF) {
+        status = @"On";
+    } else if (state == SHIM_AUTOSAVE_UNAVAILABLE) {
+        status = @"Cannot work in this setup; see the log files";
+    } else if (state == SHIM_AUTOSAVE_STOPPED) {
+        status = @"Stopped after failed tries; choose a time again to retry";
+    } else if (state == SHIM_AUTOSAVE_NO_COMMAND) {
+        status = last != nil ? [NSString stringWithFormat:@"Nothing to copy in this view; last copy at %@", last]
+                             : @"Nothing to copy in this view (it has no Save Copy As)";
+    } else if (state == SHIM_AUTOSAVE_HELD) {
+        status = last != nil ? [NSString stringWithFormat:@"Last copy at %@; waiting for Audition to be idle", last]
+                             : @"Waiting for Audition to be idle";
+    } else {
+        status = last != nil ? [NSString stringWithFormat:@"Last copy at %@", last] : @"On; no copy made yet";
+    }
+    autosave_status.title = status;
+}
+
+- (void)chooseAutosave:(NSMenuItem *)sender {
+    NSString *folder = folder_from("AUDITIONM_DATA_DIR");
+    NSNumber *minutes = sender.representedObject;
+    if (folder == nil || ![minutes isKindOfClass:[NSNumber class]]) {
+        return;
+    }
+    NSString *path = [folder stringByAppendingPathComponent:@".autosave-minutes"];
+    if (minutes.intValue <= 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+        mac_log(@"autosave is now off");
+    } else {
+        [[NSString stringWithFormat:@"%d\n", minutes.intValue] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        mac_log(@"autosave is now every %d minutes", minutes.intValue);
+    }
+    [self refreshAutosaveMenu];
+}
+
+- (void)showAutosaveFolder:(id)sender {
+    (void)sender;
+    NSString *folder = autosave_folder();
+    [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:folder isDirectory:YES]];
 }
 
 - (void)managePlugins:(id)sender {
@@ -1818,6 +1979,48 @@ static NTSTATUS shim_wait_event(void *args) {
     return status;
 }
 
+/* The Windows half says where autosave stands and hears what is set. On its own thread, not the main one. */
+static NTSTATUS shim_autosave(void *args) {
+    struct shim_autosave *call = args;
+
+    pthread_mutex_lock(&autosave_lock);
+    BOOL news = autosave_state != call->state || (autosave_age == UINT32_MAX) != (call->last_age == UINT32_MAX) ||
+                (call->last_age != UINT32_MAX && call->last_age < autosave_age);
+    autosave_state = call->state;
+    autosave_age = call->last_age;
+    autosave_told = time(NULL);
+    pthread_mutex_unlock(&autosave_lock);
+    if (news) {
+        /* So the line in the menu is right the moment the menu is looked at. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [[AMShim shared] refreshAutosaveMenu];
+        });
+    }
+
+    call->minutes = 0;
+    call->keep = 10;
+    call->length = 0;
+    @autoreleasepool {
+        int keep = setting_named(@".autosave-keep").intValue;
+        call->minutes = autosave_minutes();
+        if (keep >= 1 && keep <= 500) {
+            call->keep = (uint32_t)keep;
+        }
+        if (call->minutes > 0) {
+            /* Made here, so the folder is there before the first copy and comes back if somebody removes it. */
+            NSString *folder = autosave_folder();
+            char *room = (char *)(uintptr_t)call->folder;
+            const char *path = folder.fileSystemRepresentation;
+            BOOL made = [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+            if (made && room != NULL && path != NULL && strlen(path) < call->capacity) {
+                memcpy(room, path, strlen(path));
+                call->length = (uint32_t)strlen(path);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS shim_set_window_color(void *args) {
     struct shim_window_color *colour = args;
     uint32_t hwnd = colour->hwnd, rgb = colour->rgb;
@@ -1843,6 +2046,7 @@ __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_fu
     shim_open_cancel,
     shim_popup_begin,
     shim_popup_poll,
+    shim_autosave,
 };
 
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
@@ -1855,4 +2059,5 @@ __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_wo
     shim_open_cancel,
     shim_popup_begin,
     shim_popup_poll,
+    shim_autosave,
 };

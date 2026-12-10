@@ -54,6 +54,8 @@ static BOOL refresh_effects;
 static BOOL frame_disabled; /* a dialog has the main window disabled: its menus must not work */
 static DWORD frame_attached_at;
 
+static UINT where_message;  /* asked of the main window: where on its thread's stack is it answering from? */
+
 static struct shim_text bar_text; /* the menu bar as last read */
 static DWORD last_hash;
 static BOOL have_pushed;
@@ -329,6 +331,38 @@ static DWORD menu_shape(void) {
     return shape ^ (IsWindowEnabled(frame) ? 0u : 0x80000000u);
 }
 
+/* For autosave: one menu of the menu bar, as if it were about to show. */
+void shim_announce_menu(UINT index) {
+    HMENU bar = (frame && IsWindow(frame)) ? GetMenu(frame) : NULL;
+    HMENU popup = bar != NULL ? GetSubMenu(bar, (int)index) : NULL;
+    DWORD_PTR result;
+
+    if (popup == NULL) {
+        return;
+    }
+    SendMessageTimeoutW(frame, WM_INITMENU, (WPARAM)bar, 0, SMTO_ABORTIFHUNG, 150, &result);
+    announce_popup(popup, index);
+}
+
+/*
+ * Where the main window's thread answers from: an address on its stack. A
+ * program waiting in its outermost loop answers from the same shallow place
+ * every time; one that is inside a command of its own (working an effect in,
+ * showing a dialog or a menu) answers from deeper. Autosave reads its "idle"
+ * from that. 0 if the window does not answer in time.
+ */
+UINT_PTR shim_frame_depth(void) {
+    DWORD_PTR answer = 0;
+
+    if (frame == NULL || where_message == 0 || !IsWindow(frame)) {
+        return 0;
+    }
+    if (!SendMessageTimeoutW(frame, where_message, 0, 0, SMTO_ABORTIFHUNG, 80, &answer)) {
+        return 0;
+    }
+    return (UINT_PTR)answer;
+}
+
 /* The same for every menu of the menu bar, so their first showing is already right. */
 static void prime_menu_bar(void) {
     HMENU bar = (frame && IsWindow(frame)) ? GetMenu(frame) : NULL;
@@ -363,6 +397,9 @@ static LRESULT call_previous(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 }
 
 static LRESULT CALLBACK frame_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (where_message != 0 && message == where_message) {
+        return (LRESULT)(UINT_PTR)__builtin_frame_address(0); /* see shim_frame_depth */
+    }
     switch (message) {
         case WM_NCCALCSIZE:
             /*
@@ -603,6 +640,7 @@ static void handle_event(const struct shim_wait_event *event, DWORD *resync_at) 
             } else if (frame != NULL && IsWindow(frame)) {
                 /* Exactly what the window's own menu sends when an item is chosen. */
                 PostMessageW(frame, WM_COMMAND, MAKEWPARAM(event->a & 0xFFFF, 0), 0);
+                autosave_note_activity();
                 *resync_at = GetTickCount() + 300;
             }
             break;
@@ -661,6 +699,8 @@ static DWORD WINAPI shim_thread(void *unused) {
         shim_log("started without a Mac half (not running under Wine)");
     }
     arrivals_install();
+    where_message = RegisterWindowMessageA("AuditionM.where");
+    autosave_install();
 
     for (;;) {
         struct shim_wait_event event;
@@ -714,6 +754,7 @@ static DWORD WINAPI shim_thread(void *unused) {
             last_colours = now;
         }
         arrivals_tick(frame, frame_attached_at);
+        autosave_tick(frame, frame_attached_at);
     }
     return 0;
 }

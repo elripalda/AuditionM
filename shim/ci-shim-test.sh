@@ -33,8 +33,10 @@ show_logs() {
     for f in "$T/app.log" "$T/run.log" "$T/logs/shim.log" "$T/logs/menu.log" "$T/logs/launcher.log"; do
         [ -f "$f" ] || continue
         echo "--- ${f#"$T"/}"
-        tail -n 60 "$f" | cut -c1-220 || true
+        grep -v '^INITPOPUP' "$f" | tail -n 70 | cut -c1-220 || true
     done
+    [ -d "$T/autosave folder" ] && ls -la "$T/autosave folder" | sed 's/^/    /'
+    true
     screencapture -x "$SHOTS/failure.png" 2>/dev/null || true
     WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
 }
@@ -68,6 +70,13 @@ ui_script() {
 tell application "System Events" to tell $PROC
 $1
 end tell
+EOF
+}
+
+# A whole AppleScript, which may have handlers of its own. In it, THE_PROGRAM stands for the process.
+ui_program() {
+    perl -e 'alarm 300; exec @ARGV' osascript - <<EOF 2>&1
+${1//THE_PROGRAM/$PROC}
 EOF
 }
 
@@ -164,18 +173,18 @@ echo "    switching an option off and on again made and removed its file"
 echo "==> Font choices, and Bold as a switch of its own"
 FONTS="menu \"Font in Dialogs and Lists\" of menu item \"Font in Dialogs and Lists\" of $OPTIONS"
 echo "    $(ui "get name of every menu item of $FONTS" | cut -c1-260)"
+ui "click menu item \"Lucida Grande\" of $FONTS" >/dev/null
+sleep 1
+[ "$(cat "$T/data/.font-choice")" = "Lucida Grande" ]
 ui "click menu item \"Verdana (Wider)\" of $FONTS" >/dev/null
 sleep 1
 [ "$(cat "$T/data/.font-choice")" = "Verdana" ]
-ui "click menu item \"Lucida Grande (Modern)\" of $FONTS" >/dev/null
-sleep 1
-[ "$(cat "$T/data/.font-choice")" = "modern" ]
 ui "click menu item \"Bold\" of $FONTS" >/dev/null
 sleep 1
 test -f "$T/data/.font-bold"
-echo "    a font choice wrote its name, and Bold made its file (it stays for the next start, further down)"
-# This start was without Bold: a dialog font comes out at the weight the program asked for.
-grep -q '^FONT weight=400 ' "$T/app.log"
+echo "    a font choice wrote its name, and Bold made its file (both stay for the next start, further down)"
+# This start was without either: a dialog font comes out as the program asked for it.
+grep -q '^FONT weight=400 width=122 ' "$T/app.log"
 echo "    $(grep '^FONT' "$T/app.log" | tail -n 1 | tr -d '\r')"
 
 echo "==> Item states come from the program"
@@ -287,11 +296,18 @@ wait_for '^ARGUMENTS' "$T/app.log" 60
 grep '^ARGUMENTS' "$T/app.log" | tr -d '\r' | sed 's/^/    /'
 grep -q '^ARGUMENTS .*a file to open\.wav' "$T/app.log"
 wait_for '^LAYOUT' "$T/app.log" 60
-# Bold was switched on above: the fonts of dialogs are now asked for in bold, others are left alone.
-grep 'bolder text' "$T/logs/shim.log" | tail -n 2 | cut -c1-200 | sed 's/^/    /'
-grep -q '6 of 6 font functions watched' "$T/logs/shim.log"
+# Verdana and Bold were chosen above: the font of dialogs is now asked for as Verdana in bold,
+# so the same words come out wider than in either weight of the program's own font (122 and 146);
+# a font the program uses for something else is left alone.
+grep 'fonts:' "$T/logs/shim.log" | tail -n 2 | cut -c1-200 | sed 's/^/    /'
+grep -q 'in the chosen font, in bold (6 of 6 font functions watched)' "$T/logs/shim.log"
 echo "    $(grep '^FONT' "$T/app.log" | tail -n 1 | tr -d '\r')"
 grep -q '^FONT weight=700 .* other_weight=400' "$T/app.log"
+if grep -q '^FONT weight=700 width=1[24][26] ' "$T/app.log"; then
+    echo "error: the dialog font is still the program's own"
+    exit 1
+fi
+printf 'modern\n' >"$T/data/.font-choice"
 rm -f "$T/data/.font-bold"
 # Told that the plugin list changed, the shim chooses the program's refresh command by itself.
 wait_for 'COMMAND id=951 source=0' "$T/app.log" 20
@@ -305,45 +321,72 @@ echo "    Effects > VST now holds: $MAKERS"
 [ "$MAKERS" = "Alpha Audio, Beta Sound, missing value, Other Plugin..." ]
 # 600 plugins of one maker would be a menu far taller than the screen, which macOS scrolls in
 # leaps. They come as parts that fit, each named after the first and the last name in it.
+# On a small screen there are more parts than fit a menu, and the parts come in parts themselves.
 ALPHA="menu \"Alpha Audio\" of menu item \"Alpha Audio\" of $VST"
 BETA="menu \"Beta Sound\" of menu item \"Beta Sound\" of $VST"
+ROWS="$(sed -n 's/.*in parts of at most \([0-9]*\).*/\1/p' "$T/run.log" | tail -n 1)"
+echo "    rows that fit a menu on this screen: $ROWS"
 echo "    under Beta Sound: $(ui "get name of every menu item of $BETA" | cut -c1-330)"
-SIZES="$(ui_script "set sizes to \"\"
-set n to count of menu items of $BETA
-repeat with i from 1 to n
-    set sizes to sizes & (count of menu items of menu 1 of menu item i of $BETA) & \" \"
-end repeat
-return sizes")"
-echo "    plugins in each part: $SIZES"
-[ "$(tr ' ' '\n' <<<"$SIZES" | awk 'NF { sum += $1; if ($1 > most) most = $1 } END { print sum, (most <= 36 ? "fits" : "too long") }')" = "600 fits" ]
-# A plugin is listed under its full name, put together again from Audition's submenus.
-FIRST="$(ui "get name of menu item 1 of menu 1 of menu item 1 of $ALPHA")"
-echo "    first under Alpha Audio: $FIRST"
-[ "$FIRST" = "Tone 0001..." ]
-# The part of a maker's list that holds a given plugin.
-part_with() {
-    ui_script "set n to count of menu items of $2
-repeat with i from 1 to n
-    if exists menu item \"$1\" of menu 1 of menu item i of $2 then return name of menu item i of $2
-end repeat
-return \"\""
+# Every plugin of a maker, and the longest menu anywhere below the maker.
+MEASURE='on measure(theMenu)
+    tell application "System Events"
+        set n to count of menu items of theMenu
+        if not (exists menu 1 of menu item 1 of theMenu) then return {n, n}
+        set plugins to 0
+        set longest to n
+        repeat with i from 1 to n
+            set {inside, itsLongest} to my measure(menu 1 of menu item i of theMenu)
+            set plugins to plugins + inside
+            if itsLongest > longest then set longest to itsLongest
+        end repeat
+    end tell
+    return {plugins, longest}
+end measure'
+MEASURED="$(ui_program "$MEASURE
+tell application \"System Events\" to tell THE_PROGRAM
+    set {plugins, longest} to my measure($BETA)
+end tell
+return (plugins as text) & \" plugins, longest menu \" & (longest as text)")"
+echo "    Beta Sound: $MEASURED"
+[ "${MEASURED%%,*}" = "600 plugins" ]
+[ "${MEASURED##* }" -le "$ROWS" ]
+# A plugin, wherever below a maker it is: chosen through the Mac menu, as a person would.
+CHOOSE='on find(theMenu, wanted)
+    tell application "System Events"
+        if exists menu item wanted of theMenu then return menu item wanted of theMenu
+        if not (exists menu 1 of menu item 1 of theMenu) then return missing value
+        repeat with i from 1 to (count of menu items of theMenu)
+            set found to my find(menu 1 of menu item i of theMenu, wanted)
+            if found is not missing value then return found
+        end repeat
+    end tell
+    return missing value
+end find'
+choose_plugin() {
+    ui_program "$CHOOSE
+tell application \"System Events\" to tell THE_PROGRAM
+    set found to my find($2, \"$1\")
+    if found is missing value then return \"not found\"
+    click found
+end tell
+return \"chosen\""
 }
+# A plugin is listed under its full name, put together again from Audition's submenus.
+[ "$(choose_plugin 'Tone 0001...' "$ALPHA")" = "chosen" ]
+wait_for 'COMMAND id=1000 source=0' "$T/app.log" 15
+echo "    Tone 0001 is under Alpha Audio by its full name"
 # "Wide" > "Mix" held plugins of both makers; each went to its own.
-PART="$(part_with 'Wide Mix 0700...' "$BETA")"
-echo "    Wide Mix 0700 is in the part named: $PART"
-[ -n "$PART" ]
-ui "click menu item \"Wide Mix 0700...\" of menu 1 of menu item \"$PART\" of $BETA" >/dev/null
+[ "$(choose_plugin 'Wide Mix 0700...' "$BETA")" = "chosen" ]
 wait_for 'COMMAND id=1699 source=0' "$T/app.log" 15
 echo "    choosing Wide Mix 0700 under its maker sent the program its own command"
-PART="$(part_with 'Wide Mix 0600...' "$ALPHA")"
-[ -n "$PART" ]
-ui "click menu item \"Wide Mix 0600...\" of menu 1 of menu item \"$PART\" of $ALPHA" >/dev/null
+[ "$(choose_plugin 'Wide Mix 0600...' "$ALPHA")" = "chosen" ]
 wait_for 'COMMAND id=1599 source=0' "$T/app.log" 15
-# A picture of one part open, for a person to look at.
+# A picture of the parts open, for a person to look at.
 ui 'click menu bar item "Effects" of menu bar 1' >/dev/null || true
 ui 'click menu item "VST" of menu "Effects" of menu bar item "Effects" of menu bar 1' >/dev/null || true
 ui "click menu item \"Beta Sound\" of $VST" >/dev/null || true
-ui "click menu item 2 of $BETA" >/dev/null || true
+ui "click menu item 1 of $BETA" >/dev/null || true
+ui "click menu item 2 of menu 1 of menu item 1 of $BETA" >/dev/null 2>&1 || true
 sleep 1
 screencapture -x "$SHOTS/3b-plugin-list-in-parts.png" || true
 for _ in 1 2 3 4; do
@@ -447,13 +490,149 @@ ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1'
 wait_for '^EXIT' "$T/app.log" 15
 wait "$RUN_PID" || true
 
+echo "==> Autosave: the program's own Save Copy As, chosen for it while it is idle"
+# The stand-in has a sound "open" this time. What it writes on Save Copy As says how often the
+# sound was changed, so the copies can be told apart. A copy is due every 4 seconds here.
+AUTOSAVE="$T/autosave folder"
+mkdir -p "$AUTOSAVE"
+printf '%s\n' "$AUTOSAVE" >"$T/data/.autosave-folder"
+printf '2\n' >"$T/data/.autosave-keep"
+rm -f "$T/data/.autosave-minutes"
+WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
+: >"$T/app.log"
+MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=420 MENUAPP_PLUGINS=20 MENUAPP_DOCUMENT=1 \
+    MENUAPP_WORK_SECONDS=10 MENUAPP_PLAY_SECONDS=8 AUDITIONM_TEST_AUTOSAVE_SECONDS=4 \
+    "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run.log" 2>&1 &
+RUN_PID=$!
+wait_for '^LAYOUT' "$T/app.log" 60
+ui 'set frontmost to true' >/dev/null || true
+sleep 2
+copies() {
+    find "$AUTOSAVE" -type f | wc -l | tr -d ' '
+}
+saved_line() {
+    grep -n "^SAVED id=106 changes=$1 " "$T/app.log" | head -n 1 | cut -d: -f1
+}
+EDIT='menu "Edit" of menu bar item "Edit" of menu bar 1'
+SAVES='menu "Autosave" of menu item "Autosave" of menu 1 of menu bar item 2 of menu bar 1'
+echo "    $(ui "get name of every menu item of $SAVES" | cut -c1-330)"
+# Switched on from the menu while the program runs; nothing has to be started again.
+ui "click menu item \"Every 5 Minutes\" of $SAVES" >/dev/null
+sleep 1
+[ "$(cat "$T/data/.autosave-minutes")" = "5" ]
+wait_for 'autosave: every 5 minutes' "$T/logs/shim.log" 20
+grep -E 'autosave: (ready|not possible)|sound watch' "$T/logs/shim.log" | cut -c1-200 | sed 's/^/    /'
+grep -q 'autosave: ready' "$T/logs/shim.log"
+
+# Nothing was changed yet: no copy.
+wait_for 'nothing was changed since the last one' "$T/logs/shim.log" 45
+[ "$(copies)" = "0" ]
+echo "    nothing changed: no copy"
+
+# A change: one copy, in the folder, with no save window and without the sound itself being touched.
+ui "click menu item \"Change Something\" of $EDIT" >/dev/null
+wait_for '^SAVED id=106 changes=1 ' "$T/app.log" 40
+sleep 3
+ls "$AUTOSAVE" | sed 's/^/    in the folder: /'
+[ "$(copies)" = "1" ]
+ls "$AUTOSAVE" | grep -q '^demo take (autosave 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]\.[0-9][0-9]\.[0-9][0-9])\.wav$'
+[ "$(cat "$AUTOSAVE"/*.wav | tr -d '\r\n')" = "demo take, changed 1 times" ]
+if grep -q '^SAVEHOOK' "$T/app.log"; then
+    echo "error: the program's save window was started"
+    exit 1
+fi
+TITLE="$(ui 'get name of window 1')"
+echo "    the sound is still marked as changed: $TITLE"
+grep -q 'demo take\.wav\*' <<<"$TITLE"
+grep 'the program asked where to save' "$T/logs/shim.log" | tail -n 1 | cut -c1-220 | sed 's/^/    /'
+
+# Nothing more is changed: no second copy.
+sleep 12
+[ "$(copies)" = "1" ]
+echo "    twelve seconds without a change: still one copy"
+
+# While the program is in the middle of a command of its own, as when it works an effect in, a copy waits.
+ui "click menu item \"Change Something\" of $EDIT" >/dev/null
+ui "click menu item \"Work for a While\" of $EDIT" >/dev/null
+wait_for '^WORK ends' "$T/app.log" 40
+wait_for '^SAVED id=106 changes=2 ' "$T/app.log" 30
+grep 'in the middle of something' "$T/logs/shim.log" | tail -n 1 | cut -c1-220 | sed 's/^/    /'
+grep -q 'in the middle of something' "$T/logs/shim.log"
+[ "$(grep -n '^WORK ends' "$T/app.log" | tail -n 1 | cut -d: -f1)" -lt "$(saved_line 2)" ]
+echo "    the copy came after the work, not in the middle of it"
+
+# The same while sound is played or recorded.
+ui "click menu item \"Change Something\" of $EDIT" >/dev/null
+ui "click menu item \"Play for a While\" of $EDIT" >/dev/null
+wait_for '^PLAY ends' "$T/app.log" 40
+wait_for '^SAVED id=106 changes=3 ' "$T/app.log" 30
+echo "    $(grep '^PLAY begins' "$T/app.log" | tail -n 1 | tr -d '\r')"
+# Wine's own sound functions still ran, and turned the blocks down as they do without a device.
+grep -q '^PLAY begins: Windows answered 5 to a block to play and 5 to a block to record into' "$T/app.log"
+grep -q 'waiting because sound is' "$T/logs/shim.log"
+[ "$(grep -n '^PLAY ends' "$T/app.log" | tail -n 1 | cut -d: -f1)" -lt "$(saved_line 3)" ]
+echo "    the copy came after the sound had stopped"
+
+# Of one sound the newest copies are kept: two here.
+sleep 3
+[ "$(copies)" = "2" ]
+[ "$(cat "$AUTOSAVE"/*.wav | tr -d '\r' | sort | tr '\n' '|')" = "demo take, changed 2 times|demo take, changed 3 times|" ]
+echo "    three copies were made, the newest two are kept"
+
+# Somebody does something that changes nothing: the copy made then is the same as the last, and is dropped.
+ui "click menu item \"Loop Mode\" of $EDIT" >/dev/null
+wait_for 'the same as the one before it and was not kept' "$T/logs/shim.log" 40
+[ "$(copies)" = "2" ]
+echo "    a copy that is the same as the one before it was not kept"
+
+# The menu says where it stands.
+STATUS="$(ui "get name of every menu item of $SAVES")"
+echo "    $(cut -c1-330 <<<"$STATUS")"
+grep -q 'Last copy at' <<<"$STATUS"
+ui 'click menu bar item 2 of menu bar 1' >/dev/null || true
+ui 'click menu item "Autosave" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null || true
+sleep 1
+screencapture -x "$SHOTS/3c-autosave-menu.png" || true
+for _ in 1 2 3; do
+    perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+done
+sleep 1
+
+# Switched off from the menu: at once, and for good.
+ui "click menu item \"Off\" of $SAVES" >/dev/null
+sleep 1
+test ! -e "$T/data/.autosave-minutes"
+wait_for 'autosave: switched off' "$T/logs/shim.log" 20
+ui "click menu item \"Change Something\" of $EDIT" >/dev/null
+sleep 12
+[ "$(copies)" = "2" ]
+echo "    switched off: a change is no longer copied"
+
+# The program now remembers the autosave folder as where it last saved. Its own save window
+# must not open there: it opens where it would have opened before.
+ui 'set frontmost to true' >/dev/null || true
+ui 'click menu item "Save As..." of menu "File" of menu bar item "File" of menu bar 1' >/dev/null
+wait_for 'it opens where it would have before instead' "$T/logs/shim.log" 20
+sleep 2
+screencapture -x "$SHOTS/3d-save-window-by-hand.png" || true
+perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+wait_for '^SAVE cancelled id=107' "$T/app.log" 20
+echo "    the program's own save window opened as before, and was closed again"
+
+echo "--- autosave, as the shim wrote it down ---"
+grep -E 'autosave|save window' "$T/logs/shim.log" | cut -c1-200 | sed 's/^/    /'
+ui 'click menu item "Quit AuditionM" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
+wait_for '^EXIT' "$T/app.log" 15
+wait "$RUN_PID" || true
+rm -f "$T/data/.autosave-folder" "$T/data/.autosave-keep"
+
 echo "==> For information: a picture of a dialog in each font choice"
 # Nothing from here on can fail the test; the pictures are for a person to judge.
 trap - ERR
 set +e
 FONT_NUMBER=0
-for choice in "modern" "modern+bold" "Verdana" "Verdana+bold" "Geneva" "Geneva+bold" "Trebuchet MS" "Trebuchet MS+bold" \
-    "Helvetica Neue" "Helvetica Neue+bold" "DIN Alternate" "Arial Rounded MT Bold" "classic" "classic+bold"; do
+for choice in "modern" "modern+bold" "Lucida Grande" "Lucida Grande+bold" "Verdana" "Verdana+bold" "Geneva" "Geneva+bold" \
+    "Trebuchet MS" "Trebuchet MS+bold" "Helvetica Neue" "Helvetica Neue+bold" "DIN Alternate" "Arial Rounded MT Bold"; do
     FONT_NUMBER=$((FONT_NUMBER + 1))
     font="${choice%+bold}"
     rm -f "$T/data/.font-bold"

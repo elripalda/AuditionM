@@ -134,7 +134,7 @@ mkdir -p "$RES/shim"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -shared -static-libgcc \
     -o "$WORK/auditionm.dll" "$ROOT/shim/win/shim.c" "$ROOT/shim/win/menutext.c" "$ROOT/shim/win/redirect.c" \
     "$ROOT/shim/win/openfile.c" "$ROOT/shim/win/popup.c" "$ROOT/shim/win/arrivals.c" "$ROOT/shim/win/fonts.c" \
-    -luser32 -lgdi32
+    "$ROOT/shim/win/sound.c" "$ROOT/shim/win/autosave.c" -luser32 -lgdi32
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -municode -mwindows -static-libgcc \
     -o "$RES/shim/auditionm-start.exe" "$ROOT/shim/win/start.c"
 clang -O2 -Wall -Wextra -fobjc-arc -arch x86_64 -mmacosx-version-min=10.15 -dynamiclib \
