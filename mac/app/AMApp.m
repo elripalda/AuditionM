@@ -82,6 +82,7 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
     BOOL _afterExit;
     BOOL _quitting;
     BOOL _sideCommand;
+    pid_t _sidePid; /* the launcher running a side command, 0 if none */
     BOOL _testMode;
     BOOL _testPackageUsed;
 }
@@ -299,6 +300,11 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
     _result = status;
     [_watch invalidate];
     _watch = nil;
+    /* A side command (Plugins..., a report) still waiting on a question that was just thrown away must not stay. */
+    if (_sidePid > 0) {
+        kill(_sidePid, SIGTERM);
+        _sidePid = 0;
+    }
     [_pipes forgetReplies];
     [AMDialog dismissAll];
     [AMProgressPanel hide];
@@ -398,17 +404,25 @@ static BOOL AMDescendsFrom(pid_t pid, pid_t ancestor) {
     if (_sideCommand || !([command isEqualToString:@"--plugins"] || [command isEqualToString:@"--report"])) {
         return;
     }
+    pid_t pid = AMSpawnLauncher(_launcher, @[command], NO);
+    if (pid <= 0) {
+        return;
+    }
     _sideCommand = YES;
-    NSString *launcher = _launcher;
+    _sidePid = pid;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      pid_t pid = AMSpawnLauncher(launcher, @[command], NO);
-      if (pid > 0) {
-          AMWaitFor(pid);
-      }
+      AMWaitFor(pid);
       dispatch_async(dispatch_get_main_queue(), ^{
         self->_sideCommand = NO;
-        /* Whatever it showed is gone; Audition has the screen again. */
-        [self bringSessionForward];
+        if (self->_sidePid == pid) {
+            self->_sidePid = 0;
+        }
+        /* A launcher that ended without saying so must not leave its progress up. */
+        [AMProgressPanel hide];
+        if (!self->_afterExit) {
+            /* Whatever it showed is gone; Audition has the screen again. */
+            [self bringSessionForward];
+        }
       });
     });
 }

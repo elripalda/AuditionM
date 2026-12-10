@@ -50,7 +50,18 @@ pid_t AMSpawnLauncher(NSString *launcher, NSArray<NSString *> *arguments, BOOL p
     argv[count - 1] = NULL;
 
     pid_t pid = 0;
-    int rc = posix_spawn(&pid, "/bin/bash", NULL, NULL, argv, environ);
+    /* Only standard input, output and error go to the launcher (and from it to Wine and the plugin helper). */
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    posix_spawn_file_actions_init(&actions);
+    for (int fd = 0; fd <= 2; fd++) {
+        posix_spawn_file_actions_addinherit_np(&actions, fd);
+    }
+    int rc = posix_spawn(&pid, "/bin/bash", &actions, &attributes, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
     for (size_t index = 0; index + 1 < count; index++) {
         free(argv[index]);
     }

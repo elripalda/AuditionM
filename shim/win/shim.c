@@ -211,8 +211,40 @@ static void dump_menu(void) {
     if (file == INVALID_HANDLE_VALUE) {
         return;
     }
+    /*
+     * One line per item: depth, flags, command, submenu, title, shortcut. A
+     * title that starts with a number and a space is one of the program's
+     * lists of recent or open files ("1 D:/Takes/Take 3.wav"); it is left out,
+     * because the log goes into problem reports and must name no file.
+     */
     if (bar_text.length) {
-        WriteFile(file, bar_text.data, (DWORD)bar_text.length, &written, NULL);
+        const char *line = bar_text.data, *end = bar_text.data + bar_text.length;
+        while (line < end) {
+            const char *stop = memchr(line, '\n', (size_t)(end - line));
+            const char *title = line;
+            int tabs = 0;
+            stop = stop != NULL ? stop + 1 : end;
+            while (title < stop && tabs < 4) {
+                if (*title++ == '\t') {
+                    tabs++;
+                }
+            }
+            if (tabs == 4 && title < stop && *title >= '0' && *title <= '9' &&
+                (title[1] == ' ' || (title + 2 < stop && title[1] >= '0' && title[1] <= '9' && title[2] == ' '))) {
+                const char *after = memchr(title, '\t', (size_t)(stop - title));
+                static const char hidden[] = "(numbered entry, not logged)";
+                WriteFile(file, line, (DWORD)(title - line), &written, NULL);
+                WriteFile(file, hidden, sizeof(hidden) - 1, &written, NULL);
+                if (after != NULL) {
+                    WriteFile(file, after, (DWORD)(stop - after), &written, NULL);
+                } else {
+                    WriteFile(file, "\n", 1, &written, NULL);
+                }
+            } else {
+                WriteFile(file, line, (DWORD)(stop - line), &written, NULL);
+            }
+            line = stop;
+        }
     }
     CloseHandle(file);
 }
@@ -277,13 +309,24 @@ static void push_menu(DWORD reply_to) {
  * A program enables, ticks and fills in its menus when Windows tells it one
  * is about to show. Nothing shows here, so say it ourselves.
  */
+static DWORD announce_resumes; /* while the program is busy, a second of not asking */
+
 static void announce_popup(HMENU popup, UINT index) {
     DWORD_PTR result;
     if (frame == NULL || !IsMenu(popup)) {
         return;
     }
-    SendMessageTimeoutW(frame, WM_INITMENUPOPUP, (WPARAM)popup, MAKELPARAM(index, FALSE), SMTO_ABORTIFHUNG, 150,
-                        &result);
+    if (announce_resumes != 0 && (LONG)(GetTickCount() - announce_resumes) < 0) {
+        return; /* it did not answer the last one in time: the rest would each wait as long */
+    }
+    announce_resumes = 0;
+    if (!SendMessageTimeoutW(frame, WM_INITMENUPOPUP, (WPARAM)popup, MAKELPARAM(index, FALSE), SMTO_ABORTIFHUNG, 150,
+                             &result)) {
+        announce_resumes = GetTickCount() + 1000;
+        if (announce_resumes == 0) {
+            announce_resumes = 1;
+        }
+    }
 }
 
 /*

@@ -57,6 +57,7 @@
 #define ID_SAVE_AS 107
 #define ID_EXIT 199
 #define ID_RECENT_FIRST 201
+#define ID_RECENT_LISTED 251
 #define ID_UNDO 301
 #define ID_COPY 302
 #define ID_LOOP 303
@@ -136,6 +137,13 @@ static HMENU build_menu(int plugins) {
     AppendMenuA(file, MF_SEPARATOR, 0, NULL);
     AppendMenuA(file, MF_POPUP, (UINT_PTR)recent_menu, "&Recent Files");
     AppendMenuA(file, MF_SEPARATOR, 0, NULL);
+    if (env_number("MENUAPP_RECENT_FILES", 0)) {
+        /* As Audition and most programs of its time list recently used files: numbered, with the whole path. */
+        AppendMenuA(file, MF_STRING, ID_RECENT_LISTED, "&1 C:\\Takes\\take one.wav");
+        AppendMenuA(file, MF_STRING, ID_RECENT_LISTED + 1, "&2 D:\\Sessions\\mix two.ses");
+        AppendMenuA(file, MF_STRING, ID_RECENT_LISTED + 2, "&3 C:\\Takes\\take three.wav");
+        AppendMenuA(file, MF_SEPARATOR, 0, NULL);
+    }
     AppendMenuA(file, MF_STRING, ID_EXIT, "E&xit\tCtrl+Q");
 
     AppendMenuA(edit, MF_STRING, ID_UNDO, "&Undo\tCtrl+Z");
@@ -686,6 +694,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     wc.lpfnWndProc = window_proc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
+    wc.hIcon = LoadIconA(instance, MAKEINTRESOURCEA(1)); /* when built with an icon of its own, as Audition has */
     wc.lpszClassName = "AuditionMMenuTest";
     RegisterClassA(&wc);
 

@@ -78,9 +78,23 @@ if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
     softwareupdate --install-rosetta --agree-to-license
 fi
 
-echo "==> Stand-in program"
+echo "==> Stand-in program, with an icon of its own as Audition has"
+python3 - "$T/standin.ico" <<'EOF'
+import struct, sys
+size = 32
+pixels = b"".join(struct.pack("<BBBB", 0x20, 0x80, 0xf0, 0xff) for _ in range(size * size))  # orange, opaque
+mask = b"\x00" * (size * size // 8)
+header = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, len(pixels) + len(mask), 0, 0, 0, 0)
+image = header + pixels + mask
+with open(sys.argv[1], "wb") as out:
+    out.write(struct.pack("<HHH", 0, 1, 1))
+    out.write(struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(image), 6 + 16))
+    out.write(image)
+EOF
+printf '1 ICON "standin.ico"\n' >"$T/standin.rc"
+(cd "$T" && i686-w64-mingw32-windres standin.rc -O coff -o standin-res.o)
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -mwindows -static-libgcc \
-    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" -luser32 -lgdi32 -lcomdlg32 -lshell32 -lwinmm
+    -o "$T/menuapp.exe" "$ROOT/shim/test/menuapp.c" "$T/standin-res.o" -luser32 -lgdi32 -lcomdlg32 -lshell32 -lwinmm
 
 echo "==> Windows environment"
 "$LAUNCH" --no-launch
@@ -102,7 +116,7 @@ fi
 
 echo "==> Start the stand-in program with the shim"
 : >"$T/app.log"
-MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 \
+MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=150 MENUAPP_PLUGINS=1200 MENUAPP_RECENT_FILES=1 \
     "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run.log" 2>&1 &
 RUN_PID=$!
 wait_for '^START' "$T/app.log" 60
@@ -132,6 +146,12 @@ for name in File Edit Effects Options Window Help; do
 done
 screencapture -x "$SHOTS/1-menu-bar.png" || true
 
+echo "==> The Dock shows the app's icon, not the program's own"
+grep -h 'Dock icon:' "$T/run.log" "$T/logs/shim.log" 2>/dev/null | sort -u | cut -c1-200 | sed 's/^/    /'
+grep -qE 'Dock icon: the program.s own icon was (taken away|showing and was replaced)' "$T/run.log" "$T/logs/shim.log"
+# The picture: one AuditionM speaker, and no orange square, in the Dock.
+screencapture -x "$SHOTS/1b-dock-icon.png" || true
+
 echo "==> One Window menu: the program's, with the Mac's Minimize and Zoom added"
 [ "$(grep -o 'Window' <<<"$BAR" | wc -l | tr -d ' ')" = "1" ]
 WINDOW_MENU="$(ui 'get name of every menu item of menu "Window" of menu bar item "Window" of menu bar 1')"
@@ -150,6 +170,40 @@ fi
 ui 'click menu item "Settings…" of menu 1 of menu bar item 2 of menu bar 1' >/dev/null
 wait_for 'COMMAND id=401 source=0' "$T/app.log" 15
 echo "    Settings in the application menu sent the program its own Settings command"
+
+echo "==> The Dock menu offers the program's recent files, and never logs their names"
+wait_for 'Dock menu: 3 recent files' "$T/run.log" 20
+grep 'Dock menu:' "$T/run.log" | sort -u | cut -c1-160 | sed 's/^/    /'
+if grep -qE 'take one|Takes|mix two' "$T/logs/menu.log" "$T/logs/shim.log" "$T/run.log"; then
+    echo "error: a recent file's name or folder reached a log"
+    exit 1
+fi
+grep -q 'numbered entry, not logged' "$T/logs/menu.log"
+# A right click on the running program's tile, as a person would (for information: the
+# Dock's own interface is not always reachable this way).
+DOCK_SAID="$(perl -e 'alarm 40; exec @ARGV' osascript -e 'tell application "System Events" to tell process "Dock"
+    set found to "no tile with the recent files"
+    repeat with tile in (every UI element of list 1 whose name is "AuditionM")
+        try
+            perform action "AXShowMenu" of tile
+            delay 1
+            if exists menu item "take one.wav" of menu 1 of tile then
+                set found to name of every menu item of menu 1 of tile
+                do shell script "screencapture -x " & quoted form of "'"$SHOTS/10-dock-menu.png"'"
+                click menu item "take one.wav" of menu 1 of tile
+                exit repeat
+            end if
+            key code 53
+        end try
+    end repeat
+    return found
+end tell' 2>&1)" || true
+echo "    Dock menu, right-clicked: $(printf '%s' "$DOCK_SAID" | cut -c1-200)"
+if wait_for 'COMMAND id=251 source=0' "$T/app.log" 10; then
+    echo "    choosing take one.wav in the Dock menu sent the program that item's own command"
+else
+    echo "    (the Dock menu could not be driven from here; the log line above is the check)"
+fi
 
 echo "==> The app's own Options in the AuditionM menu"
 # A tick here is an empty file in the data folder, which the launcher reads at the next start.
@@ -279,6 +333,9 @@ WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
 # start the stand-in from a path with spaces and brackets, with such an argument.
 SPACED="$T/Program Files (x86)/Stand In 1.5"
 mkdir -p "$SPACED"
+# Two favourites, as a person would have chosen them, one of them in other letters.
+printf 'Tone 0002\nwide mix 0700\nNo Such Plugin\n' >"$T/data/plugin-favorites.txt"
+rm -f "$T/data/plugin-recent.txt"
 cp "$T/menuapp.exe" "$SPACED/menuapp.exe"
 MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=300 MENUAPP_PLUGINS=1200 MENUAPP_AUDITION_STYLE=1 \
     AUDITIONM_TEST_OPEN_REPLY_FILE="$T/open-reply.txt" AUDITIONM_TEST_POPUP_REPLY_FILE="$T/popup-reply.txt" \
@@ -405,6 +462,55 @@ ui "click menu item \"Other Plugin...\" of $VST" >/dev/null
 wait_for 'COMMAND id=990 source=0' "$T/app.log" 15
 echo "    so did one from the same submenu under the other maker, and the entry that is no Mac plugin"
 grep 'sorted into' "$T/run.log" | tail -n 1 | cut -c1-160 | sed 's/^/    /' || true
+
+echo "==> Favourite and recent plugins at the top of the menu that holds the plugins"
+sleep 2
+EFFECTS_TOP="$(ui 'get name of menu items 1 thru 3 of menu "Effects" of menu bar item "Effects" of menu bar 1')"
+echo "    Effects begins: $EFFECTS_TOP"
+[ "$EFFECTS_TOP" = "Favourite Plugins, Recent Plugins, missing value" ]
+FAVS='menu "Favourite Plugins" of menu item "Favourite Plugins" of menu "Effects" of menu bar item "Effects" of menu bar 1'
+RECENTS='menu "Recent Plugins" of menu item "Recent Plugins" of menu "Effects" of menu bar item "Effects" of menu bar 1'
+FAV_NAMES="$(ui "get name of every menu item of $FAVS")"
+echo "    Favourite Plugins: $FAV_NAMES"
+grep -q '^Tone 0002\.\.\., Wide Mix 0700\.\.\., missing value, Hold Option' <<<"$FAV_NAMES"
+# The plugins chosen above, newest first; "Other Plugin..." is no Mac plugin.
+printf '    plugin-recent.txt: %s\n' "$(tr '\n' ',' <"$T/data/plugin-recent.txt")"
+[ "$(tr '\n' ',' <"$T/data/plugin-recent.txt")" = "Wide Mix 0600,Wide Mix 0700,Tone 0001," ]
+RECENT_NAMES="$(ui "get name of every menu item of $RECENTS")"
+echo "    Recent Plugins: $RECENT_NAMES"
+[ "$RECENT_NAMES" = "Wide Mix 0600..., Wide Mix 0700..., Tone 0001..." ]
+ui "click menu item \"Tone 0002...\" of $FAVS" >/dev/null
+wait_for 'COMMAND id=1001 source=0' "$T/app.log" 15
+echo "    a favourite sends the plugin's own command"
+sleep 2
+[ "$(head -n 1 "$T/data/plugin-recent.txt")" = "Tone 0002" ]
+[ "$(ui "get name of menu item 1 of $RECENTS")" = "Tone 0002..." ]
+echo "    and moves to the top of Recent Plugins"
+ui 'click menu bar item "Effects" of menu bar 1' >/dev/null || true
+ui "click menu item \"Favourite Plugins\" of menu \"Effects\" of menu bar item \"Effects\" of menu bar 1" >/dev/null || true
+sleep 1
+screencapture -x "$SHOTS/3c-favourite-plugins.png" || true
+for _ in 1 2 3; do
+    perl -e 'alarm 20; exec @ARGV' osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1 || true
+done
+# Option held while choosing a plugin adds it to the favourites (for information: whether
+# System Events can hold a key down for a menu click is not certain).
+COMMANDS_BEFORE="$(grep -c '^COMMAND' "$T/app.log" || true)"
+perl -e 'alarm 60; exec @ARGV' osascript -e "tell application \"System Events\"
+    key down option
+    try
+        tell $PROC to click menu item \"Tone 0001...\" of $RECENTS
+    end try
+    key up option
+end tell" >/dev/null 2>&1 || true
+sleep 2
+if grep -q 'favourite plugins: one added, 3 now' "$T/run.log"; then
+    grep -q '^Tone 0001$' "$T/data/plugin-favorites.txt"
+    [ "$(grep -c '^COMMAND' "$T/app.log" || true)" = "$COMMANDS_BEFORE" ]
+    echo "    Option-choosing Tone 0001 added it to the favourites, without opening the plugin"
+else
+    echo "    (System Events could not hold Option for the click; not checked here)"
+fi
 
 echo "==> Right-click menus are Mac menus"
 grep 'right-click menus are' "$T/logs/shim.log" | tail -n 1 | sed 's/^/    /'
@@ -647,6 +753,38 @@ fi
 wait "$RUN_PID" || true
 rm -f "$T/data/.autosave-folder" "$T/data/.autosave-keep"
 
+echo "==> Sharper Text: settings written at the start, and taken back when it is switched off"
+# GitHub's Mac has no Retina screen; the test says it has one.
+reg_value() {
+    "$LAUNCH" --wine reg query "$1" /v "$2" 2>/dev/null | tr -d '\r' | awk -v name="$2" '$1 == name { print $NF }'
+}
+: >"$T/data/.sharper-text"
+WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
+: >"$T/app.log"
+AUDITIONM_TEST_SCREEN_SCALE=2 MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=12 MENUAPP_PLUGINS=20 MENUAPP_SHOW_DIALOG=1 \
+    "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run-sharp.log" 2>&1 &
+SHARP_PID=$!
+wait_for '^DIALOG rect=' "$T/app.log" 60
+sleep 2
+screencapture -x "$SHOTS/11-sharper-text.png" || true
+wait "$SHARP_PID" || true
+WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1 || true
+grep 'sharper text' "$T/logs/launcher.log" | tail -n 1 | sed 's/^/    /'
+[ "$(reg_value 'HKCU\Control Panel\Desktop' LogPixels)" = "0xc0" ]
+[ "$(reg_value 'HKCU\Software\Wine\Mac Driver' RetinaMode)" = "y" ]
+"$LAUNCH" --wine reg query 'HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' /ve | tr -d '\r' | grep -q HIGHDPIAWARE
+echo "    on: RetinaMode, 192 pixels to the inch, and the program told it may draw at that size"
+rm -f "$T/data/.sharper-text"
+"$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >/dev/null 2>&1 &
+SHARP_PID=$!
+sleep 8
+WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
+wait "$SHARP_PID" || true
+[ "$(reg_value 'HKCU\Control Panel\Desktop' LogPixels)" = "0x60" ]
+[ -z "$(reg_value 'HKCU\Software\Wine\Mac Driver' RetinaMode)" ]
+[ "$(cat "$T/data/.sharper-applied")" = "off" ]
+echo "    off: all three taken back"
+
 echo "==> For information: a picture of a dialog in each font choice"
 # Nothing from here on can fail the test; the pictures are for a person to judge.
 trap - ERR
@@ -678,6 +816,20 @@ for choice in "modern" "modern+bold" "Lucida Grande" "Lucida Grande+bold" "Verda
 done
 rm -f "$T/data/.font-bold"
 "$LAUNCH" --font modern >/dev/null 2>&1
+
+echo "==> For information: the program's icon set before the shim could stop it is replaced"
+WINEPREFIX="$PREFIX" "$WINESERVER" -w >/dev/null 2>&1
+: >"$T/app.log"
+AUDITIONM_TEST_ICON_LATE=1 MENUAPP_LOG="$(to_z "$T/app.log")" MENUAPP_SECONDS=20 MENUAPP_PLUGINS=20 \
+    "$LAUNCH" --shim-run "$(to_z "$T/menuapp.exe")" >"$T/run-late.log" 2>&1 &
+LATE_PID=$!
+if wait_for '^LAYOUT' "$T/app.log" 60; then
+    sleep 4
+    screencapture -x "$SHOTS/1c-dock-icon-late.png"
+    grep 'Dock icon:' "$T/run-late.log" | sort -u | cut -c1-200 | sed 's/^/    /'
+    grep -q 'showing and was replaced' "$T/run-late.log" || echo "    (not seen replaced: look at the picture)"
+fi
+wait "$LATE_PID" 2>/dev/null
 
 echo "==> For information: the running program counted as the app itself (one Dock tile?)"
 # Being tried, see name_session in the launcher. The picture and the lines

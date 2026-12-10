@@ -84,7 +84,7 @@ shots() {
     mkdir -p "$OUT"
     echo "==> Screen: $(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Resolution/{print $2; exit}')"
     local mode
-    for mode in setup setup-file setup-error setup-installer progress progress-plugins splash alert ask ask3 makers \
+    for mode in setup setup-file setup-error setup-installer progress progress-installer progress-plugins splash alert ask ask3 makers \
         maintenance working; do
         shot "$mode"
     done

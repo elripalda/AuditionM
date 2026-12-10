@@ -47,7 +47,7 @@ static BOOL load_library_in(HANDLE process, const WCHAR *library) {
     void *remote;
     HANDLE thread;
     DWORD result = 0;
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, finished = FALSE;
 
     if (load == NULL) {
         return FALSE;
@@ -61,15 +61,26 @@ static BOOL load_library_in(HANDLE process, const WCHAR *library) {
         /* System libraries sit at the same address in every program of the same kind. */
         thread = CreateRemoteThread(process, NULL, 0, load, remote, 0, NULL);
         if (thread != NULL) {
-            if (WaitForSingleObject(thread, 20000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &result)) {
-                ok = result != 0;
+            if (WaitForSingleObject(thread, 20000) == WAIT_OBJECT_0) {
+                finished = TRUE;
+                if (GetExitCodeThread(thread, &result)) {
+                    ok = result != 0;
+                }
+            } else {
+                say("the program is slow to start; the shim may load later");
             }
             CloseHandle(thread);
         } else {
+            finished = TRUE;
             say("could not start the loading thread (error %lu)", GetLastError());
         }
+    } else {
+        finished = TRUE;
     }
-    VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+    /* Still loading: the name must stay where the loader will read it. */
+    if (finished) {
+        VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+    }
     return ok;
 }
 

@@ -67,7 +67,8 @@ SYS32="$WINEPREFIX/drive_c/windows/syswow64"
 # Plugin bridge: lets Audition use the Audio Unit plugins installed on this Mac.
 BRIDGE_HOST="$RES/bridge/aubridge-host"
 BRIDGE_DLL="$RES/bridge/aubridge.dll"
-BRIDGE_PORT="${AUBRIDGE_PORT:-47815}"
+# One port per Mac user, so two people signed in at once each get their own helper.
+BRIDGE_PORT="${AUBRIDGE_PORT:-$((47815 + $(id -u) % 1000))}"
 VST_ROOT="$INSTALL_DIR/vstplugins"
 VST_DIR="$VST_ROOT/Mac Audio Units"
 # Optional list of plugin makers to show in Audition, one per line. Empty or missing = all.
@@ -86,6 +87,10 @@ OPEN_REQUESTS="$DATA_DIR/open-requests"
 
 PROGRESS_PID=""
 FORCE_IMPORT=0
+# Work that must not outlive this script if it is stopped (the app quit during
+# setup): an unpacked transfer package, and a disc image it mounted.
+CLEANUP_DIR=""
+MOUNTED_IMAGE=""
 # Set when the set of Mac plugin stand-ins was rebuilt during this start.
 STANDINS_CHANGED=0
 
@@ -95,6 +100,34 @@ STANDINS_CHANGED=0
 
 log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_DIR/launcher.log"
+}
+
+cleanup_on_exit() {
+    if [ -n "$MOUNTED_IMAGE" ]; then
+        /usr/bin/hdiutil detach -quiet -force "$MOUNTED_IMAGE" >/dev/null 2>&1
+        MOUNTED_IMAGE=""
+    fi
+    if [ -n "$CLEANUP_DIR" ]; then
+        rm -rf "$CLEANUP_DIR"
+        CLEANUP_DIR=""
+    fi
+}
+
+# Keeps a log that is only ever added to (launcher.log, setup.log) from
+# growing for good: past 1 MB, only its last 2000 lines stay.
+trim_log() {
+    local file="$LOG_DIR/$1" size
+    [ -f "$file" ] || return 0
+    size="$(wc -c <"$file" 2>/dev/null | tr -d ' ')"
+    if [ "${size:-0}" -gt 1048576 ]; then
+        tail -n 2000 "$file" >"$file.trim" 2>/dev/null && mv "$file.trim" "$file"
+    fi
+}
+
+# Is a usable copy of Audition in place? A setup that was cut short leaves
+# the marker behind, and is done again.
+audition_ready() {
+    [ -f "$INSTALL_DIR/Audition.exe" ] && [ ! -f "$DATA_DIR/.setup-unfinished" ]
 }
 
 # ----------------------------------------------------------------------------
@@ -126,7 +159,10 @@ ui_send() {
         field="${field//$UI_NL/$UI_RS}"
         line="$line$UI_TAB$field"
     done
-    printf '%s\n' "$line" >"$AUDITIONM_UI_DIR/req"
+    # The native part gone (a crash, Force Quit): say nothing rather than wait.
+    kill -0 "$AUDITIONM_UI_PID" 2>/dev/null || return 1
+    # Opened for reading and writing, so opening never waits for a reader.
+    { printf '%s\n' "$line" >&8; } 8<>"$AUDITIONM_UI_DIR/req"
 }
 
 # ui_request verb [field...]
@@ -355,7 +391,13 @@ collect_report() {
     summary="$report/summary.txt"
     mkdir -p "$report" "$out_dir"
 
-    cp "$LOG_DIR"/*.log "$report/" 2>/dev/null
+    # The last two runs of Wine; the older ones can be large with detailed logging.
+    for file in "$LOG_DIR"/*.log; do
+        case "$(basename "$file")" in
+            wine.[2-9].log) continue ;;
+        esac
+        [ -f "$file" ] && cp "$file" "$report/" 2>/dev/null
+    done
 
     count=0
     while IFS= read -r file; do
@@ -538,6 +580,58 @@ set_font() {
         fi
     } >"$file"
     run_wine regedit /S "$(to_z "$file")"
+}
+
+# Sharper Text (AuditionM > Options, `.sharper-text`): on a Retina screen, Wine
+# draws at the screen's full resolution and tells Audition the screen has
+# twice the dots per inch, so Windows text comes out sharp. Programs of 2004
+# draw some things at a fixed size, which then come out smaller, so this is a
+# switch to try, off unless chosen. Only a Retina main screen gets it.
+SHARPER_SCALE=1
+main_screen_scale() {
+    # The Mac test's way of having a Retina screen on GitHub's Mac, which has none.
+    if [ -n "${AUDITIONM_TEST_SCREEN_SCALE:-}" ]; then
+        printf '%s\n' "$AUDITIONM_TEST_SCREEN_SCALE"
+        return 0
+    fi
+    /usr/bin/osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.backingScaleFactor' 2>/dev/null |
+        cut -d. -f1
+}
+
+apply_sharper_text() {
+    local wanted="off" scale file="$DATA_DIR/sharper.reg"
+    if [ -f "$DATA_DIR/.sharper-text" ]; then
+        scale="$(main_screen_scale)"
+        if [ "${scale:-1}" -ge 2 ] 2>/dev/null; then
+            wanted="on"
+        else
+            log "sharper text: chosen, but the main screen is not a Retina screen; left off"
+        fi
+    fi
+    [ "$wanted" = "on" ] && SHARPER_SCALE=2
+    [ "$(cat "$DATA_DIR/.sharper-applied" 2>/dev/null)" = "$wanted" ] && return 0
+    [ -f "$DATA_DIR/.sharper-applied" ] || [ "$wanted" = "on" ] || return 0
+    {
+        printf 'REGEDIT4\r\n\r\n'
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]\r\n'
+        if [ "$wanted" = "on" ]; then
+            printf '"RetinaMode"="y"\r\n\r\n'
+            printf '[HKEY_CURRENT_USER\\Control Panel\\Desktop]\r\n"LogPixels"=dword:000000c0\r\n\r\n'
+            # Without this Wine would draw the program at the old size and
+            # enlarge the picture, which is no sharper than before.
+            printf '[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers]\r\n'
+            printf '@="HIGHDPIAWARE"\r\n\r\n'
+        else
+            printf '"RetinaMode"=-\r\n\r\n'
+            printf '[HKEY_CURRENT_USER\\Control Panel\\Desktop]\r\n"LogPixels"=dword:00000060\r\n\r\n'
+            printf '[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers]\r\n'
+            printf '@=-\r\n\r\n'
+        fi
+    } >"$file"
+    if run_wine regedit /S "$(to_z "$file")"; then
+        printf '%s\n' "$wanted" >"$DATA_DIR/.sharper-applied"
+        log "sharper text: $wanted"
+    fi
 }
 
 # Applies the chosen font once per change. The modern font is the default.
@@ -724,7 +818,7 @@ generate_standins() {
         return 0
     fi
 
-    if ! "$BRIDGE_HOST" --list >"$fresh" 2>>"$LOG_DIR/bridge.log"; then
+    if ! run_with_timeout 120 "$BRIDGE_HOST" --list >"$fresh" 2>>"$LOG_DIR/bridge.log"; then
         log "bridge: could not list the Mac's plugins"
         rm -f "$fresh"
         return 1
@@ -780,6 +874,8 @@ This happens once per plugin. With several hundred it can take a few minutes."
         progress_stop
     fi
 
+    # Until the new set is complete, no record says it is current.
+    rm -f "$DATA_DIR/.bridge-quick" "$DATA_DIR/.bridge-signature"
     rm -rf "$VST_DIR"
     mkdir -p "$VST_DIR"
     : >"$groups.new"
@@ -942,8 +1038,10 @@ init_prefix() {
 
 This takes a minute or two and only happens once."
     mkdir -p "$DATA_DIR"
+    # What was done to an earlier prefix has to be done to this one again.
+    rm -f "$DATA_DIR/.vst-folder-set" "$DATA_DIR/.font-applied" "$DATA_DIR/.sharper-applied"
     run_wine wineboot --init
-    "$WINESERVER" -w >/dev/null 2>&1
+    run_with_timeout 300 "$WINESERVER" -w >/dev/null 2>&1
     progress_stop
     [ -f "$WINEPREFIX/system.reg" ]
 }
@@ -988,6 +1086,7 @@ If your Mac already unzipped it, choose the folder instead." "Choose Zip..." "Ch
 check_package() {
     local src="${1%/}" entry listing manifest ext
     [ -e "$src" ] || return 2
+    is_installer_source "$src" && return 6
     if [ -d "$src" ]; then
         if [ ! -f "$src/manifest.json" ]; then
             for entry in "$src"/*/; do
@@ -1001,9 +1100,6 @@ check_package() {
         manifest="$(cat "$src/manifest.json" 2>/dev/null)" || return 2
     else
         ext="$(printf '%s' "${src##*.}" | tr 'A-Z' 'a-z')"
-        case "$ext" in
-            exe | msi | iso | dmg) return 6 ;;
-        esac
         listing="$(/usr/bin/unzip -Z1 "$src" 2>/dev/null)" || return 2
         entry="$(printf '%s\n' "$listing" | grep -E '^([^/]+/)?manifest\.json$' | head -n 1)"
         [ -n "$entry" ] || return 3
@@ -1023,6 +1119,7 @@ import_package() {
         root="$src"
     else
         work="$(mktemp -d "${TMPDIR:-/tmp}/audition15-import.XXXXXX")" || return 2
+        CLEANUP_DIR="$work"
         if ! /usr/bin/ditto -x -k "$src" "$work" >>"$LOG_DIR/setup.log" 2>&1; then
             rm -rf "$work"
             return 2
@@ -1048,7 +1145,8 @@ import_package() {
         return 4
     fi
 
-    # 1. The program folder.
+    # 1. The program folder. Until the end, the setup counts as not done.
+    : >"$DATA_DIR/.setup-unfinished"
     mkdir -p "$INSTALL_DIR"
     if ! /usr/bin/ditto "$root/app" "$INSTALL_DIR" >>"$LOG_DIR/setup.log" 2>&1; then
         [ -n "$work" ] && rm -rf "$work"
@@ -1101,8 +1199,10 @@ import_package() {
 
     cp "$root/manifest.json" "$DATA_DIR/imported-manifest.json"
     apply_mac_defaults
-    "$WINESERVER" -w >/dev/null 2>&1
+    run_with_timeout 120 "$WINESERVER" -w >/dev/null 2>&1
     [ -n "$work" ] && rm -rf "$work"
+    CLEANUP_DIR=""
+    rm -f "$DATA_DIR/.setup-unfinished"
     return 0
 }
 
@@ -1127,34 +1227,166 @@ apply_mac_defaults() {
     run_wine regedit /S "$(to_z "$file")" || log "warning: applying Mac defaults failed"
 }
 
-# Experimental: runs the user's own Audition 1.5 installer inside the app's
-# Windows environment, in place of importing a transfer package. Adobe's
-# installer shows its own windows and asks for the serial number itself.
-# Returns: 0 ok, 1 not found, 2 the installer ran but left no Audition.exe
-run_installer() {
-    local src="$1" found
-    [ -f "$src" ] || return 1
-    log "running an installer: $(basename "$src")"
-    case "$src" in
-        *.msi | *.MSI)
-            "$WINE" msiexec /i "$(to_z "$src")" >>"$LOG_DIR/setup.log" 2>&1
-            ;;
-        *)
-            # Installers look for their other files beside themselves.
-            (cd "$(dirname "$src")" && "$WINE" "$(to_z "$src")" >>"$LOG_DIR/setup.log" 2>&1)
-            ;;
+# ----------------------------------------------------------------------------
+# Setting up from Adobe's own installer
+# ----------------------------------------------------------------------------
+#
+# In place of a transfer package, the person can give the setup window what
+# they have from Adobe: the installer itself (Setup.exe or an .msi), a folder
+# copied from the disc, a disc image (.iso, .cdr, .dmg), or the disc in a
+# drive. Adobe's installer then runs in this app's Windows environment and
+# asks for the serial number itself, in its own window: this app never sees
+# or keeps the serial number, and changes nothing about how Audition checks it.
+
+# Is this something to install from, rather than a transfer package?
+is_installer_source() {
+    local src="${1%/}" ext
+    if [ -d "$src" ]; then
+        [ -f "$src/manifest.json" ] && return 1
+        [ -n "$(find_setup "$src")" ]
+        return $?
+    fi
+    ext="$(printf '%s' "${src##*.}" | tr 'A-Z' 'a-z')"
+    case "$ext" in
+        exe | msi | iso | cdr | dmg | img | toast) return 0 ;;
     esac
-    "$WINESERVER" -w >/dev/null 2>&1
+    return 1
+}
+
+# The installer to start inside a folder (a disc, or a copy of one): what the
+# disc's autorun file names, else Setup.exe nearest the top, else an .msi.
+find_setup() {
+    local dir="${1%/}" target found
+    if [ -f "$dir/autorun.inf" ] || [ -f "$dir/AUTORUN.INF" ] || [ -f "$dir/Autorun.inf" ]; then
+        target="$(cat "$dir"/[Aa][Uu][Tt][Oo][Rr][Uu][Nn].[Ii][Nn][Ff] 2>/dev/null | tr -d '\r' |
+            sed -n 's/^[[:space:]]*[Oo][Pp][Ee][Nn][[:space:]]*=[[:space:]]*//p' | head -n 1 |
+            sed 's/^"//; s/\(\.[Ee][Xx][Ee]\).*$/\1/' | tr '\\' '/')"
+        if [ -n "$target" ]; then
+            found="$(find "$dir" -maxdepth 3 -ipath "$dir/$target" -type f 2>/dev/null | head -n 1)"
+            case "$found" in
+                *.[Ee][Xx][Ee]) printf '%s\n' "$found"; return 0 ;;
+            esac
+        fi
+    fi
+    found="$(find "$dir" -maxdepth 3 -type f -iname 'setup.exe' 2>/dev/null | awk '{ print length($0) "\t" $0 }' | sort -n | head -n 1 | cut -f2-)"
+    if [ -z "$found" ]; then
+        found="$(find "$dir" -maxdepth 3 -type f -iname '*.msi' 2>/dev/null | head -n 1)"
+    fi
+    [ -n "$found" ] && printf '%s\n' "$found"
+}
+
+# A free drive letter for the disc, from R on.
+free_drive_letter() {
+    local letter
+    for letter in r s t u v w x; do
+        if [ ! -e "$WINEPREFIX/dosdevices/$letter:" ]; then
+            printf '%s' "$letter"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# set_cd_drive LETTER [cdrom|-]: tells Windows what kind of drive a letter is.
+set_cd_drive() {
+    local file="$DATA_DIR/cd-drive.reg"
+    {
+        printf 'REGEDIT4\r\n\r\n[HKEY_LOCAL_MACHINE\\Software\\Wine\\Drives]\r\n'
+        if [ "$2" = "cdrom" ]; then
+            printf '"%s:"="cdrom"\r\n\r\n' "$1"
+        else
+            printf '"%s:"=-\r\n\r\n' "$1"
+        fi
+    } >"$file"
+    run_wine regedit /S "$(to_z "$file")"
+}
+
+# install_from_source <installer, folder, disc or disc image>
+# Returns: 0 ok, 1 no installer in it, 2 the installer ran but left no
+# Audition.exe, 3 the disc image could not be opened
+install_from_source() {
+    local src="${1%/}" folder="" setup letter rel ext mount_dir found rc=0
+    [ -e "$src" ] || return 1
+    : >"$DATA_DIR/.setup-unfinished"
+    if [ -d "$src" ]; then
+        folder="$src"
+    else
+        ext="$(printf '%s' "${src##*.}" | tr 'A-Z' 'a-z')"
+        case "$ext" in
+            exe | msi)
+                folder="$(dirname "$src")"
+                setup="$src"
+                ;;
+            *)
+                mount_dir="$(mktemp -d "${TMPDIR:-/tmp}/auditionm-disc.XXXXXX")" || return 3
+                CLEANUP_DIR="$mount_dir"
+                if ! run_with_timeout 120 /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -noverify \
+                    -mountpoint "$mount_dir/disc" "$src" >>"$LOG_DIR/setup.log" 2>&1; then
+                    log "installer: the disc image could not be opened"
+                    rm -rf "$mount_dir"
+                    CLEANUP_DIR=""
+                    return 3
+                fi
+                MOUNTED_IMAGE="$mount_dir/disc"
+                folder="$mount_dir/disc"
+                ;;
+        esac
+    fi
+    [ -n "${setup:-}" ] || setup="$(find_setup "$folder")"
+    if [ -z "$setup" ]; then
+        log "installer: no Setup.exe or .msi found in what was chosen"
+        cleanup_on_exit
+        return 1
+    fi
+
+    # The disc (or its copy) as a CD drive of its own: installers of the time
+    # look for their other files there, and some check for a CD.
+    letter="$(free_drive_letter)" || letter=""
+    if [ -n "$letter" ]; then
+        mkdir -p "$WINEPREFIX/dosdevices"
+        ln -s "$folder" "$WINEPREFIX/dosdevices/$letter:"
+        set_cd_drive "$letter" cdrom
+        # Windows learns the kinds of drives when it starts: let it stop first.
+        run_with_timeout 30 "$WINESERVER" -w >/dev/null 2>&1
+        rel="${setup#"$folder"/}"
+        setup="$letter:\\$(printf '%s' "$rel" | tr '/' '\\')"
+    else
+        setup="$(to_z "$setup")"
+    fi
+    log "installer: starting Adobe's installer ($(printf '%s' "${setup##*.}" | tr 'A-Z' 'a-z'), from drive ${letter:-Z})"
+    # Through the loader Audition is started with, so the Dock shows AuditionM, not Wine.
+    (
+        name_session
+        cd "$WINEPREFIX/drive_c" || exit 1
+        case "$setup" in
+            *.[Mm][Ss][Ii]) "$WINE_MAIN" msiexec /i "$setup" >>"$LOG_DIR/setup.log" 2>&1 ;;
+            *) "$WINE_MAIN" "$setup" >>"$LOG_DIR/setup.log" 2>&1 ;;
+        esac
+    )
+    # An installer often hands over to helpers of its own and returns early;
+    # wait for those too, for as long as a person may take over it.
+    run_with_timeout 7200 "$WINESERVER" -w >/dev/null 2>&1
+
+    if [ -n "$letter" ]; then
+        set_cd_drive "$letter" -
+        rm -f "$WINEPREFIX/dosdevices/$letter:"
+    fi
+    cleanup_on_exit
+
     if [ ! -f "$INSTALL_DIR/Audition.exe" ]; then
         # Installed somewhere else on the C: drive: make the usual place lead there.
         found="$(find "$WINEPREFIX/drive_c" -iname 'Audition.exe' -not -path '*/windows/*' 2>/dev/null | head -n 1)"
-        [ -n "$found" ] || return 2
+        if [ -z "$found" ]; then
+            log "installer: finished, but no Audition.exe was installed"
+            return 2
+        fi
         mkdir -p "$(dirname "$INSTALL_DIR")"
-        ln -s "$(dirname "$found")" "$INSTALL_DIR"
+        [ -e "$INSTALL_DIR" ] || ln -s "$(dirname "$found")" "$INSTALL_DIR"
     fi
-    log "installer finished; Audition.exe is in place"
+    log "installer: finished; Audition.exe is in place"
     apply_mac_defaults
-    return 0
+    rm -f "$DATA_DIR/.setup-unfinished"
+    return $rc
 }
 
 maintenance_menu() {
@@ -1213,7 +1445,7 @@ maintenance_menu() {
             exit 0
             ;;
         "Choose which plugin makers"*)
-            if bridge_available && "$BRIDGE_HOST" --list >"$DATA_DIR/au-list.pick" 2>>"$LOG_DIR/bridge.log"; then
+            if bridge_available && run_with_timeout 120 "$BRIDGE_HOST" --list >"$DATA_DIR/au-list.pick" 2>>"$LOG_DIR/bridge.log"; then
                 if choose_makers "$DATA_DIR/au-list.pick"; then
                     choice="$(generate_standins relist)"
                     progress_stop
@@ -1239,6 +1471,11 @@ maintenance_menu() {
             "$WINESERVER" -k >/dev/null 2>&1
             if [ -d "$WINEPREFIX" ]; then
                 mv "$WINEPREFIX" "$DATA_DIR/prefix.backup-$(date +%Y%m%d-%H%M%S)"
+                # The newest two are kept; each holds a whole copy of Audition.
+                ls -d "$DATA_DIR"/prefix.backup-* 2>/dev/null | sort -r | tail -n +3 | while IFS= read -r old; do
+                    rm -rf "$old"
+                done
+                rm -f "$DATA_DIR/.vst-folder-set" "$DATA_DIR/.font-applied" "$DATA_DIR/.sharper-applied"
             fi
             ;;
         "Show log files")
@@ -1306,6 +1543,8 @@ prepare_shim() {
     if [ -f "$DATA_DIR/.font-bold" ]; then
         export AUDITIONM_FONT_BOLD=1
     fi
+    # With Sharper Text, Windows positions are in the screen's pixels.
+    export AUDITIONM_PIXELS_PER_POINT="$SHARPER_SCALE"
     # Files opened from Finder while Audition runs arrive as requests in this
     # folder. One made in the last two minutes may be for this start (a sound
     # double-clicked while the splash was up); older ones were meant for an
@@ -1337,7 +1576,7 @@ manage_plugins() {
         alert "Mac plugins are not set up yet. Open AuditionM once with your copy of Audition first."
         return 1
     fi
-    if ! "$BRIDGE_HOST" --list >"$DATA_DIR/au-list.pick" 2>>"$LOG_DIR/bridge.log"; then
+    if ! run_with_timeout 120 "$BRIDGE_HOST" --list >"$DATA_DIR/au-list.pick" 2>>"$LOG_DIR/bridge.log"; then
         alert "The Mac's plugins could not be listed."
         return 1
     fi
@@ -1397,6 +1636,7 @@ launch() {
     # Wine takes over this process. The app's native stub stays alive as its
     # parent, which is what makes macOS ask for the microphone as this app.
     name_session
+    apply_sharper_text
     if prepare_shim; then
         log "in-app shim: on"
         exec "$WINE_MAIN" "$SHIM_START" "$INSTALL_WIN\\Audition.exe" "${args[@]}" >"$LOG_DIR/wine.log" 2>&1
@@ -1415,6 +1655,10 @@ if [ "${AUDITIONM_SOURCE_ONLY:-}" = "1" ]; then
 fi
 
 mkdir -p "$LOG_DIR" "$DATA_DIR"
+trim_log launcher.log
+trim_log setup.log
+trap cleanup_on_exit EXIT
+trap 'exit 143' TERM HUP INT
 
 IMPORT_SRC=""
 NO_LAUNCH=0
@@ -1489,6 +1733,7 @@ while [ $# -gt 0 ]; do
             shift
             ensure_rosetta || exit 1
             mkdir -p "$LOG_DIR"
+            apply_sharper_text
             prepare_shim || {
                 printf 'The in-app shim is not part of this build, or the Windows environment is not set up yet.\n' >&2
                 exit 1
@@ -1525,16 +1770,10 @@ if option_key_held; then
     maintenance_menu
 fi
 
-# Experimental (--install): set up from the user's own Audition 1.5 installer
-# instead of a transfer package. Adobe's installer shows its own windows.
+# --install: the same as giving the setup window Adobe's installer or disc.
 if [ -n "${INSTALLER_SRC:-}" ]; then
-    init_prefix || fatal "First-time setup did not finish."
-    run_installer "$INSTALLER_SRC"
-    case "$?" in
-        0) ;;
-        1) fatal "Cannot find the installer: $INSTALLER_SRC" ;;
-        *) fatal "The installer finished, but Audition 1.5 was not found afterwards. The log is setup.log." ;;
-    esac
+    IMPORT_SRC="$INSTALLER_SRC"
+    FORCE_IMPORT=1
 fi
 
 SETUP_SHOWN=0
@@ -1542,10 +1781,10 @@ if ui_active; then
     # Native windows. With Audition already in place the splash goes up at
     # once. Otherwise the setup window asks for the package first, then shows
     # each step; a package that turns out to be wrong brings its form back.
-    if [ "$FORCE_IMPORT" != "1" ] && [ -f "$INSTALL_DIR/Audition.exe" ]; then
+    if [ "$FORCE_IMPORT" != "1" ] && audition_ready; then
         ui_send splash
     fi
-    while [ "$FORCE_IMPORT" = "1" ] || [ ! -f "$INSTALL_DIR/Audition.exe" ]; do
+    while [ "$FORCE_IMPORT" = "1" ] || ! audition_ready; do
         if [ -z "$IMPORT_SRC" ]; then
             IMPORT_SRC="$(choose_package)" || exit 0
         fi
@@ -1557,6 +1796,19 @@ if ui_active; then
         fi
         ui_send phase prepare
         init_prefix || fatal "First-time setup did not finish."
+        if is_installer_source "$IMPORT_SRC"; then
+            ui_send phase installer
+            install_from_source "$IMPORT_SRC"
+            result=$?
+            IMPORT_SRC=""
+            case "$result" in
+                0) log "setup from Adobe's installer finished"; FORCE_IMPORT=0 ;;
+                1) ui_send setup-error "No installer was found in that. Choose Adobe's Setup.exe, the disc, a copy of the disc, or a disc image." ;;
+                3) ui_send setup-error "That disc image could not be opened. Make a new copy of the disc, then try again." ;;
+                *) ui_send setup-error "Adobe's installer closed before Audition 1.5 was installed. Try again, and go through every step of the installer, including your serial number." ;;
+            esac
+            continue
+        fi
         ui_send phase install
         import_package "$IMPORT_SRC"
         result=$?
@@ -1580,11 +1832,24 @@ if ui_active; then
 else
     init_prefix || fatal "First-time setup did not finish."
 
-    if [ "$FORCE_IMPORT" = "1" ] || [ ! -f "$INSTALL_DIR/Audition.exe" ]; then
+    if [ "$FORCE_IMPORT" = "1" ] || ! audition_ready; then
         if [ -z "$IMPORT_SRC" ]; then
             IMPORT_SRC="$(choose_package)" || exit 0
         fi
         [ -e "$IMPORT_SRC" ] || fatal "Cannot find: $IMPORT_SRC"
+    fi
+    if [ -n "$IMPORT_SRC" ] && is_installer_source "$IMPORT_SRC"; then
+        install_from_source "$IMPORT_SRC"
+        case "$?" in
+            0) log "setup from Adobe's installer finished" ;;
+            1) fatal "No installer was found in: $IMPORT_SRC" ;;
+            3) fatal "That disc image could not be opened." ;;
+            *) fatal "Adobe's installer closed before Audition 1.5 was installed. The log is setup.log." ;;
+        esac
+        IMPORT_SRC=""
+        FORCE_IMPORT=0
+    fi
+    if [ "$FORCE_IMPORT" = "1" ] || ! audition_ready; then
         progress_start "Importing your copy of Audition 1.5..."
         import_package "$IMPORT_SRC"
         result=$?

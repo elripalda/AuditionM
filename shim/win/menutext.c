@@ -230,7 +230,11 @@ static UINT command_titled(HMENU menu, const WCHAR *wanted, int depth) {
             continue;
         }
         if (info.hSubMenu != NULL) {
-            UINT found = command_titled(info.hSubMenu, wanted, depth + 1);
+            UINT found;
+            if (GetMenuItemCount(info.hSubMenu) > 80) {
+                continue; /* a plugin list: no command looked for is in there, and reading it costs */
+            }
+            found = command_titled(info.hSubMenu, wanted, depth + 1);
             if (found != 0) {
                 return found;
             }

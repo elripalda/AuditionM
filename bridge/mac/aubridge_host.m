@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -59,6 +60,8 @@ typedef struct {
     char name[64];
     void *window;             /* retained NSWindow showing the plugin's own interface, or NULL */
     void *bar;                /* retained BarController for the buttons under it, or NULL */
+    void *frameObserver;      /* retained token of the "plugin resized itself" observer, or NULL */
+    uint32_t sharedCapacity;  /* frames per channel in the shared memory, as this side made it */
     atomic_int pendingAction; /* an AUBR_ACT_* waiting to be fetched by the stand-in */
     BOOL previewing;          /* what the host last said about its preview */
     /* How the current run of audio blocks is going, for the log and the "working" notice. */
@@ -208,7 +211,8 @@ static void *watch_main_thread(void *unused) {
         const char *job = atomic_load(&g_mainJob);
         if (job != NULL) {
             uint64_t held = (now - atomic_load(&g_mainJobStart)) / 1000000000ull;
-            if (held > atomic_load(&g_mainJobLimit)) {
+            /* Over its time, and the main thread quiet too: a question of the plugin's own keeps it turning. */
+            if (held > atomic_load(&g_mainJobLimit) && (now - atomic_load(&g_mainBeat)) / 1000000000ull > 5) {
                 hlog("stuck: \"%s\" has not finished after %llu seconds (%s). Ending so the launcher can start a fresh helper.",
                      job, (unsigned long long)held, g_mainJobFor);
                 _exit(75);
@@ -364,15 +368,21 @@ static OSStatus provide_input(void *ref, AudioUnitRenderActionFlags *flags, cons
     (void)flags;
     (void)when;
     (void)bus;
+    /* A plugin may ask for more than is there (look-ahead): what is missing is silence. */
+    UInt32 avail = c->capacity > c->sliceOffset ? c->capacity - c->sliceOffset : 0;
+    UInt32 have = frames < avail ? frames : avail;
     for (UInt32 i = 0; i < io->mNumberBuffers; i++) {
         UInt32 source = i < c->blockInputs ? i : (c->blockInputs ? c->blockInputs - 1 : 0);
         float *src = c->blockInputs ? c->in[source] + c->sliceOffset : NULL;
         if (src == NULL) {
             if (io->mBuffers[i].mData) memset(io->mBuffers[i].mData, 0, frames * sizeof(float));
-        } else if (io->mBuffers[i].mData == NULL) {
+        } else if (io->mBuffers[i].mData == NULL && frames <= avail) {
             io->mBuffers[i].mData = src;
+        } else if (io->mBuffers[i].mData == NULL) {
+            return kAudioUnitErr_TooManyFramesToProcess;
         } else {
-            memcpy(io->mBuffers[i].mData, src, frames * sizeof(float));
+            memcpy(io->mBuffers[i].mData, src, have * sizeof(float));
+            if (have < frames) memset((float *)io->mBuffers[i].mData + have, 0, (frames - have) * sizeof(float));
         }
         io->mBuffers[i].mDataByteSize = frames * (UInt32)sizeof(float);
     }
@@ -712,12 +722,16 @@ static BOOL show_editor(Conn *c) {
               /* Some plugins resize their interface themselves; follow them. */
               view.postsFrameChangedNotifications = YES;
               __weak NSWindow *weakWindow = window;
-              [[NSNotificationCenter defaultCenter] addObserverForName:NSViewFrameDidChangeNotification
-                                                                object:view
-                                                                 queue:nil
-                                                            usingBlock:^(NSNotification *note) {
-                                                              fit_window(weakWindow, note.object, "plugin resized itself");
-                                                            }];
+              id observer = [[NSNotificationCenter defaultCenter] addObserverForName:NSViewFrameDidChangeNotification
+                                                                            object:view
+                                                                             queue:nil
+                                                                        usingBlock:^(NSNotification *note) {
+                                                                          fit_window(weakWindow, note.object, "plugin resized itself");
+                                                                        }];
+              if (c->frameObserver) {
+                  [[NSNotificationCenter defaultCenter] removeObserver:(__bridge_transfer id)c->frameObserver];
+              }
+              c->frameObserver = (__bridge_retained void *)observer;
               /* Others finish laying themselves out a moment after appearing. */
               __weak NSView *weakView = view;
               for (NSNumber *delay in @[@0.3, @1.0, @2.5]) {
@@ -747,6 +761,10 @@ static void hide_editor_now(Conn *c, BOOL destroy) {
             void *barRef = c->bar;
             c->window = NULL;
             c->bar = NULL;
+            if (c->frameObserver) {
+                [[NSNotificationCenter defaultCenter] removeObserver:(__bridge_transfer id)c->frameObserver];
+                c->frameObserver = NULL;
+            }
             NSWindow *window = (__bridge_transfer NSWindow *)ref;
             window.delegate = nil;
             if (barRef) {
@@ -941,17 +959,17 @@ static void shared_block(Conn *c) {
     AubrShared *s = c->shared;
     uint32_t seq = atomic_load((_Atomic(uint32_t) *)&s->requestSeq);
     UInt32 frames = s->frames, nin = s->inputs, nout = s->outputs;
+    uint32_t room = c->sharedCapacity;
     float *in = (float *)(s + 1);
-    float *out = in + (size_t)s->channels * s->capacity;
+    float *out = in + (size_t)MAX_CHANNELS * room;
     uint32_t status = 0;
 
-    if (frames == 0 || frames > s->capacity || nin > s->channels || nout > s->channels || nin > MAX_CHANNELS ||
-        nout > MAX_CHANNELS || !ensure_capacity(c, frames)) {
+    if (frames == 0 || frames > room || nin > MAX_CHANNELS || nout > MAX_CHANNELS || !ensure_capacity(c, frames)) {
         status = 7;
     } else {
-        for (UInt32 i = 0; i < nin; i++) memcpy(c->in[i], in + (size_t)i * s->capacity, frames * sizeof(float));
+        for (UInt32 i = 0; i < nin; i++) memcpy(c->in[i], in + (size_t)i * room, frames * sizeof(float));
         run_block(c, frames, nin, nout);
-        for (UInt32 i = 0; i < nout; i++) memcpy(out + (size_t)i * s->capacity, c->out[i], frames * sizeof(float));
+        for (UInt32 i = 0; i < nout; i++) memcpy(out + (size_t)i * room, c->out[i], frames * sizeof(float));
     }
     s->status = status;
     c->sharedHandled = seq;
@@ -1021,7 +1039,9 @@ static void *serve(void *arg) {
 
     for (;;) {
         if (wait_next(c) == 2) {
-            shared_block(c);
+            @autoreleasepool {
+                shared_block(c);
+            }
             continue;
         }
         if (!read_all(c->fd, &req, sizeof(req))) break;
@@ -1323,6 +1343,7 @@ static void *serve(void *arg) {
                     c->shared->magic = AUBR_SHARED_MAGIC;
                     c->shared->capacity = capacity;
                     c->shared->channels = MAX_CHANNELS;
+                    c->sharedCapacity = capacity;
                     out.bytes = (uint32_t)bytes;
                     strlcpy(out.path, c->sharedPath, sizeof(out.path));
                     sent = reply(c->fd, 0, capacity, MAX_CHANNELS, &out, sizeof(out));
@@ -1465,7 +1486,12 @@ static void *accept_connections(void *arg) {
     int yes = 1;
     for (;;) {
         int fd = accept(server, NULL, NULL);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                usleep(100000); /* the connection stays queued; trying again at once would only spin */
+            }
+            continue;
+        }
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
         Conn *c = calloc(1, sizeof(Conn));
         if (!c) {
@@ -1504,6 +1530,16 @@ int main(int argc, char *argv[]) {
     }
 
     signal(SIGPIPE, SIG_IGN);
+
+    /* One connection per plugin, and plugins open files of their own: the default 256 is soon reached. */
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0) {
+        rlim_t wanted = files.rlim_max == RLIM_INFINITY || files.rlim_max > 10240 ? 10240 : files.rlim_max;
+        if (files.rlim_cur < wanted) {
+            files.rlim_cur = wanted;
+            setrlimit(RLIMIT_NOFILE, &files);
+        }
+    }
 
     int server = socket(AF_INET, SOCK_STREAM, 0);
     if (server < 0) {

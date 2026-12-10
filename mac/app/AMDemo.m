@@ -72,6 +72,12 @@ static NSMutableArray *gDemoKeep;
         [setup show];
         [setup showPhase:@"install"];
         window = setup.window;
+    } else if ([mode isEqualToString:@"progress-installer"]) {
+        AMSetupController *setup = [self setupWithCheckResult:6];
+        [setup show];
+        [setup showPhase:@"prepare"];
+        [setup showPhase:@"installer"];
+        window = setup.window;
     } else if ([mode isEqualToString:@"progress-plugins"]) {
         AMSetupController *setup = [self setupWithCheckResult:0];
         [setup show];

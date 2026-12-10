@@ -103,6 +103,7 @@ static DWORD next_due, last_look, last_copy_started, last_command_at, held_since
 static BOOL command_seen;
 static int steady, failures, depth_samples;
 static enum busy last_said = IDLE;
+static unsigned said_while_held; /* reasons logged while one copy waits */
 static BOOL stopped, seen_star, said_no_command, said_nothing_new, said_depth;
 /*
  * Mouse and keyboard. Windows says when somebody last touched them, on a
@@ -297,7 +298,7 @@ static int copies_of(const WCHAR *base, WCHAR stamps[][STAMP_LENGTH + 1], int ro
     return count;
 }
 
-/* Are two files the same, byte for byte? Very large ones are not compared. */
+/* Are two files the same, byte for byte? Large ones are not compared (and count as different). */
 static BOOL same_files(const WCHAR *one, const WCHAR *other) {
     static BYTE a[65536], b[65536];
     ULONGLONG size_one, size_other;
@@ -305,7 +306,8 @@ static BOOL same_files(const WCHAR *one, const WCHAR *other) {
     BOOL same = TRUE;
 
     if (!file_size(one, &size_one) || !file_size(other, &size_other) || size_one != size_other ||
-        size_one > ((ULONGLONG)1 << 30)) {
+        size_one > ((ULONGLONG)64 << 20)) {
+        /* Not compared above 64 MB: reading two such files would hold up the menus for seconds. Both are kept. */
         return FALSE;
     }
     first = CreateFileW(one, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -595,8 +597,7 @@ static BOOL answer_save(void *ofn_any, BOOL unicode) {
     if (lock_ready && !shim_inside_original()) {
         EnterCriticalSection(&lock);
         if (pending && GetCurrentThreadId() == pending_thread && GetTickCount() - pending_since <= ANSWER_WAIT_MS) {
-            pending = FALSE;
-            ours = TRUE;
+            ours = TRUE; /* `pending` stays until the answer is set below, so a look in between sees neither gone */
         }
         LeaveCriticalSection(&lock);
     }
@@ -617,6 +618,7 @@ static BOOL answer_save(void *ofn_any, BOOL unicode) {
         ok = fill_answer(ofn, unicode);
     }
     EnterCriticalSection(&lock);
+    pending = FALSE;
     answered = ok;
     refused = !ok;
     answered_at = GetTickCount();
@@ -1093,8 +1095,9 @@ void autosave_tick(HWND frame, DWORD attached_at) {
         if (held_since == 0) {
             held_since = now;
         }
-        if (busy != last_said && busy != LEARNING && busy != IN_USE) {
-            last_said = busy; /* said when the reason changes, not at every look */
+        if (busy != last_said && busy != LEARNING && busy != IN_USE && said_while_held < 4) {
+            last_said = busy; /* said when the reason changes, not at every look, and a few times a wait at most */
+            said_while_held++;
             if (busy == MID_COMMAND) {
                 shim_log("autosave: a copy is due; waiting because %s (it answers from %lu bytes deeper on its stack than when idle)",
                          busy_words[busy], deeper);
@@ -1110,6 +1113,7 @@ void autosave_tick(HWND frame, DWORD attached_at) {
     steady = 0;
     held_since = 0;
     last_said = IDLE;
+    said_while_held = 0;
 
     /* Idle. Is there a command to copy with, and something new to copy? */
     bar = GetMenu(frame);
@@ -1129,7 +1133,8 @@ void autosave_tick(HWND frame, DWORD attached_at) {
     said_no_command = FALSE;
     state = SHIM_AUTOSAVE_WATCHING;
 
-    GetWindowTextW(frame, title, ARRAYSIZE(title));
+    /* Read without sending the window a message: it may have become busy since the look above. */
+    InternalGetWindowText(frame, title, ARRAYSIZE(title));
     star = wcschr(title, '*') != NULL;
     if (star) {
         seen_star = TRUE;

@@ -47,7 +47,7 @@
         return NO;
     }
     /* Read and write, so the pipe never reports "no more writers". */
-    int fd = open(_requestPath.fileSystemRepresentation, O_RDWR);
+    int fd = open(_requestPath.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         return NO;
     }
@@ -77,7 +77,7 @@
             continue;
         }
         [pending appendBytes:buffer length:(NSUInteger)count];
-        for (;;) {
+        for (;;) @autoreleasepool {
             const char *bytes = pending.bytes;
             const char *end = memchr(bytes, '\n', pending.length);
             if (end == NULL) {
@@ -115,7 +115,7 @@
           if (self.generation != generation) {
               return;
           }
-          fd = open(path.fileSystemRepresentation, O_WRONLY | O_NONBLOCK);
+          fd = open(path.fileSystemRepresentation, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
           if (fd < 0) {
               usleep(20000);
           }

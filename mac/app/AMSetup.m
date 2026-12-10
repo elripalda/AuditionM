@@ -80,7 +80,7 @@ static const CGFloat kCardPad = 32.0;
 
 - (void)showEmpty {
     _title.stringValue = @"Drop it here";
-    _note.stringValue = @"The zip made on your PC";
+    _note.stringValue = @"Your transfer zip, or Adobe's installer or disc";
     _note.textColor = AMWhite(0.7);
     _choose.title = @"Choose file";
 }
@@ -184,6 +184,8 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
     NSInteger _total;
     NSDate *_phaseStart;
     NSTimer *_timer;
+    BOOL _byInstaller; /* step two is Adobe's installer, which the person goes through */
+    NSTextField *_stepsNote;
 }
 
 - (instancetype)init {
@@ -289,9 +291,9 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
                                                                                attributes:hint];
     [_serialField setAccessibilityLabel:@"Serial number"];
     [_serialBox addSubview:_serialField];
-    _serialNote = AMLabel(@"Installing straight from the installer is not ready yet. For now, make a transfer "
-                          @"package on your PC and drop that here.",
-                          AMFont(13.0, NSFontWeightRegular), AMWhite(0.7));
+    _serialNote = AMLabel(@"Adobe's own installer opens next, in a window of its own. Go through it as you would "
+                          @"on a PC, and type your serial number there when it asks. AuditionM never sees or keeps it.",
+                          AMFont(13.0, NSFontWeightRegular), AMWhite(0.8));
 
     _lock = [AMGlyph glyph:AMGlyphLock color:AMWhite(0.74) frame:NSMakeRect(kCardPad, 0.0, 18.0, 18.0)];
     _footNote = AMLabel(@"Stays on this Mac. Nothing is uploaded.", AMFont(13.0, NSFontWeightRegular), AMWhite(0.74));
@@ -336,15 +338,11 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
     }
 
     BOOL installer = (_state == AMPackageInstaller);
-    _serialLabel.hidden = !installer;
-    _serialBox.hidden = !installer;
+    _serialLabel.hidden = YES;
+    _serialBox.hidden = YES;
     _serialNote.hidden = !installer;
     if (installer) {
-        y += 20.0;
-        _serialLabel.frame = NSMakeRect(x, y, width, 18.0);
-        y += 18.0 + 8.0;
-        _serialBox.frame = NSMakeRect(x, y, width, 46.0);
-        y += 46.0 + 10.0;
+        y += 16.0;
         height = AMLabelHeight(_serialNote, width);
         _serialNote.frame = NSMakeRect(x, y, width, height);
         y += height;
@@ -378,7 +376,8 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = NO;
-    panel.message = @"Choose the Audition15-Transfer.zip made on your PC, or its unzipped folder.";
+    panel.message = @"Choose the Audition15-Transfer.zip made on your PC, or Adobe's Audition 1.5 installer, "
+                    @"disc, copy of the disc, or disc image.";
     panel.prompt = @"Choose";
     __weak typeof(self) weakSelf = self;
     [panel beginSheetModalForWindow:self.window
@@ -395,9 +394,9 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
     _error = nil;
     NSString *name = path.lastPathComponent;
     NSString *extension = path.pathExtension.lowercaseString;
-    if ([@[@"exe", @"msi", @"iso", @"dmg"] containsObject:extension]) {
+    if ([@[@"exe", @"msi", @"iso", @"cdr", @"dmg", @"img", @"toast"] containsObject:extension]) {
         _state = AMPackageInstaller;
-        [_drop showFile:name note:@"An installer" good:NO];
+        [_drop showFile:name note:@"Adobe's installer" good:YES];
         [self layoutForm];
         return;
     }
@@ -428,7 +427,7 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
         case 6:
             _state = AMPackageInstaller;
             _error = nil;
-            [_drop showFile:name note:@"An installer" good:NO];
+            [_drop showFile:name note:@"Adobe's installer" good:YES];
             break;
         case 4:
             _state = AMPackageBad;
@@ -458,6 +457,7 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
 - (void)pressStart {
     switch (_state) {
         case AMPackageGood:
+        case AMPackageInstaller:
             if (_path != nil) {
                 NSString *path = _path;
                 [self beginSteps];
@@ -468,11 +468,8 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
             break;
         case AMPackageChecking:
             break;
-        case AMPackageInstaller:
-            [self setError:@"Installing straight from the installer is not ready yet. Use a transfer package for now."];
-            break;
         case AMPackageNone:
-            [self setError:@"Choose your Audition 1.5 transfer package first."];
+            [self setError:@"Choose your Audition 1.5 transfer package, or Adobe's installer or disc, first."];
             break;
         case AMPackageBad:
             break; /* what is wrong is already on screen */
@@ -551,6 +548,7 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
     note.alignment = NSTextAlignmentCenter;
     note.frame = NSMakeRect(0.0, y, kWidth, 18.0);
     [_steps addSubview:note];
+    _stepsNote = note;
 }
 
 - (void)beginSteps {
@@ -617,7 +615,7 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
         case 0:
             return @"About a minute";
         case 1:
-            return @"A few seconds";
+            return _byInstaller ? @"In Adobe's installer" : @"A few seconds";
         case 2:
             if (_total > 0) {
                 return [NSString stringWithFormat:@"%ld of %ld", (long)MIN(_done, _total), (long)_total];
@@ -641,7 +639,7 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
             target = 0.03 + 0.35 * (1.0 - exp(-elapsed / 45.0));
             break;
         case 1:
-            target = 0.40 + 0.15 * (1.0 - exp(-elapsed / 6.0));
+            target = 0.40 + 0.15 * (1.0 - exp(-elapsed / (_byInstaller ? 180.0 : 6.0)));
             break;
         case 2:
             if (_total > 0) {
@@ -665,10 +663,16 @@ typedef NS_ENUM(NSInteger, AMPackageState) {
 }
 
 - (void)showPhase:(NSString *)phase {
-    NSUInteger index = [@[@"prepare", @"install", @"plugins", @"done"] indexOfObject:phase];
+    BOOL installer = [phase isEqualToString:@"installer"];
+    NSUInteger index = installer ? 1 : [@[@"prepare", @"install", @"plugins", @"done"] indexOfObject:phase];
     if (index == NSNotFound) {
         return;
     }
+    if (installer || index == 0) {
+        _byInstaller = installer;
+    }
+    _stepsNote.stringValue = (installer ? @"Adobe's installer is open in its own window. Type your serial number there when it asks."
+                                        : @"This happens once. You can keep using your Mac.");
     [self beginSteps];
     _phase = (NSInteger)index;
     _phaseStart = [NSDate date];

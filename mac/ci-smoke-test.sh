@@ -169,5 +169,40 @@ stop_wine
 echo "==> Second run does not ask to import again"
 "$LAUNCH" --no-launch
 
+echo "==> Setting up from an installer on a disc image (a stand-in installer)"
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+D="$T/disc"
+mkdir -p "$D"
+i686-w64-mingw32-gcc -O2 -o "$D/SETUP.EXE" "$SRC_DIR/test/standin-setup.c"
+printf 'from the disc\r\n' >"$D/PAYLOAD.TXT"
+printf '[autorun]\r\nopen=SETUP.EXE\r\n' >"$D/AUTORUN.INF"
+hdiutil makehybrid -quiet -iso -joliet -default-volume-name STANDIN -o "$T/standin.iso" "$D"
+# What the setup window's quick check says: 6 is "an installer", 0 a transfer package.
+set +e
+"$LAUNCH" --check-package "$T/standin.iso"; ISO_CODE=$?
+"$LAUNCH" --check-package "$D"; DISC_CODE=$?
+"$LAUNCH" --check-package "$T/Audition15-Transfer.zip"; ZIP_CODE=$?
+set -e
+echo "    check: disc image $ISO_CODE, disc folder $DISC_CODE, transfer package $ZIP_CODE"
+[ "$ISO_CODE" = 6 ] && [ "$DISC_CODE" = 6 ] && [ "$ZIP_CODE" = 0 ]
+LETTERS_BEFORE="$(ls "$PREFIX/dosdevices" | tr '\n' ' ')"
+"$LAUNCH" --install "$T/standin.iso" --no-launch
+INSTALLED="$PREFIX/drive_c/Program Files (x86)/Adobe/Audition 1.5"
+grep -q 'MZ stand-in installed' "$INSTALLED/Audition.exe"
+sed 's/^/    /' "$INSTALLED/install-check.txt"
+grep -q 'cdrom=yes' "$INSTALLED/install-check.txt"
+grep -q 'payload=from the disc' "$INSTALLED/install-check.txt"
+"$LAUNCH" --wine reg query 'HKLM\Software\Adobe\Audition\1.5' /v InstalledBy | tr -d '\r' | grep -q standin-setup
+test ! -f "$T/data/.setup-unfinished"
+LETTERS_AFTER="$(ls "$PREFIX/dosdevices" | tr '\n' ' ')"
+echo "    drive letters before: $LETTERS_BEFORE"
+echo "    drive letters after : $LETTERS_AFTER"
+[ "$LETTERS_BEFORE" = "$LETTERS_AFTER" ]
+if hdiutil info | grep -q 'standin.iso'; then
+    echo "error: the disc image was left mounted"
+    exit 1
+fi
+grep 'installer:' "$T/logs/launcher.log" | sed 's/^/    /'
+
 WINEPREFIX="$PREFIX" "$APP/Contents/Resources/wine/bin/wineserver" -k >/dev/null 2>&1 || true
 echo "Smoke test passed."

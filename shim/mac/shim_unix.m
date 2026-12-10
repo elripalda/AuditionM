@@ -57,6 +57,8 @@ static void mac_log(NSString *format, ...) {
     fprintf(stderr, "auditionm-shim(mac): %s\n", line.UTF8String);
 }
 
+static NSString *folder_from(const char *variable);
+
 static void deadline_after(struct timespec *deadline, unsigned milliseconds) {
     struct timeval now;
     gettimeofday(&now, NULL);
@@ -88,6 +90,11 @@ static void post_event(uint32_t type, uint32_t a, uint32_t b, uint32_t serial) {
         slot->serial = serial;
         event_count++;
         pthread_cond_signal(&event_cond);
+    } else {
+        static unsigned dropped;
+        if (dropped++ == 0) {
+            mac_log(@"the program did not take events for a while; a menu choice may have been lost");
+        }
     }
     pthread_mutex_unlock(&event_lock);
 }
@@ -140,6 +147,7 @@ static uint32_t popup_next_token;
 @protocol AMWineController
 + (id)sharedController;
 - (NSImage *)applicationIcon;
+- (void)setApplicationIcon:(NSImage *)icon;
 @end
 
 /* Wine's Mac driver keeps each window's Windows handle in this property. */
@@ -170,6 +178,16 @@ static BOOL isMine(NSMenuItem *item) {
 @property(nonatomic, copy) NSString *lastGrouping;
 @property(nonatomic) BOOL ownIcon;
 @property(nonatomic) BOOL iconTaken;
+@property(nonatomic) BOOL iconWatched;
+@property(nonatomic) NSUInteger iconReplaced;
+@property(nonatomic) NSTimeInterval iconReplacedAt;
+@property(nonatomic, weak) NSImage *iconShown; /* what AppKit gave back once the program's icon was taken away */
+@property(nonatomic) BOOL reshow; /* show the newest menu text again: favourites or recent plugins changed */
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *pluginNames; /* command -> a Mac plugin's full name */
+@property(nonatomic, strong) NSMutableDictionary<NSString *, AMNode *> *pluginByName;   /* full name, small letters -> its item */
+@property(nonatomic, strong) NSMutableArray<AMNode *> *groupedItems; /* the menu whose plugins were sorted by maker */
+@property(nonatomic, strong) NSArray<NSArray *> *recentFiles; /* the program's own recent files: title, command */
+@property(nonatomic, strong) NSMenu *dockMenu;
 @property(nonatomic) NSUInteger shownMenus;
 @property(nonatomic, strong) NSHashTable<NSMenu *> *openMenus;
 @property(nonatomic, strong) AMPopupRequest *popupRequest; /* the right-click menu on screen, if any */
@@ -216,6 +234,8 @@ static BOOL isMine(NSMenuItem *item) {
     self.timer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
     mac_log(@"started");
+    [self applyIcon];
+    [self watchDock];
 }
 
 - (void)tick:(NSTimer *)timer {
@@ -226,23 +246,121 @@ static BOOL isMine(NSMenuItem *item) {
 }
 
 /*
- * The Mac driver gives the running program the icon stored in the Windows
- * program file, and may do so again later. Whenever the icon showing is the
- * driver's, take it away, so the Dock and the app switcher show the app's
- * own icon, which follows light and dark mode.
+ * The Mac driver makes an icon from the one stored in the Windows program
+ * file, and hands it to the Dock when the program's first window shows. The
+ * app's own icon (which follows light and dark mode) is what the Dock shows
+ * for a program without an icon of its own, so:
+ *  - as soon as this half is loaded, which is normally before the program
+ *    has a window, the driver's icon is taken away, and the Dock never sees
+ *    it;
+ *  - should the program's icon be showing all the same (the window came
+ *    first, or something set it again), it is taken away then.
  */
 - (void)applyIcon {
-    if (!self.ownIcon || [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+    if (!self.ownIcon) {
         return;
     }
     Class<AMWineController> driver = NSClassFromString(@"WineApplicationController");
     id<AMWineController> controller = [(id)driver respondsToSelector:@selector(sharedController)] ? [driver sharedController] : nil;
-    NSImage *driverIcon = [(id)controller respondsToSelector:@selector(applicationIcon)] ? [controller applicationIcon] : nil;
+    BOOL late = getenv("AUDITIONM_TEST_ICON_LATE") != NULL; /* the test's way of being too late */
 
-    if (!self.iconTaken || (driverIcon != nil && NSApp.applicationIconImage == driverIcon)) {
-        NSApp.applicationIconImage = nil; /* nil means: the icon the app bundle declares */
-        self.iconTaken = YES;
+    if (!self.iconWatched && !late) {
+        if ([(id)controller respondsToSelector:@selector(setApplicationIcon:)]) {
+            [controller setApplicationIcon:nil];
+        }
+        self.iconWatched = YES;
+        mac_log(@"Dock icon: the program's own icon was taken away before %@",
+                [NSApp activationPolicy] == NSApplicationActivationPolicyRegular ? @"(too late) its first window" : @"its first window");
     }
+    if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+        return;
+    }
+    NSImage *showing = NSApp.applicationIconImage;
+    BOOL ours = showing == nil || showing == self.iconShown || [showing.name isEqualToString:NSImageNameApplicationIcon];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+
+    if (!self.iconTaken || (!ours && self.iconReplaced < 20 && now - self.iconReplacedAt > 2.0)) {
+        if (late && !self.iconWatched) {
+            self.iconWatched = YES;
+        }
+        if ([(id)controller respondsToSelector:@selector(setApplicationIcon:)]) {
+            [controller setApplicationIcon:nil];
+        }
+        NSApp.applicationIconImage = nil; /* nil means: the icon the app bundle declares */
+        self.iconShown = NSApp.applicationIconImage;
+        if (!ours) {
+            self.iconReplaced++;
+            mac_log(@"Dock icon: the program's own icon was showing and was replaced (%lu times)", (unsigned long)self.iconReplaced);
+        }
+        self.iconTaken = YES;
+        self.iconReplacedAt = now;
+    }
+}
+
+/* ---- the Dock menu: the program's own recent files ------------------------ */
+
+/*
+ * Wine's application delegate has no Dock menu. One is added to its class, so
+ * that a right click on the running Audition in the Dock offers the files in
+ * the program's own list of recent files (the numbered items at the end of
+ * its File menu), each sending the program the same command as that item.
+ */
+static NSMenu *dock_menu_for(id self_, SEL cmd, NSApplication *application) {
+    (void)self_;
+    (void)cmd;
+    (void)application;
+    return [AMShim shared].dockMenu;
+}
+
+- (void)watchDock {
+    id delegate = NSApp.delegate;
+    SEL selector = @selector(applicationDockMenu:);
+    if (delegate == nil || [delegate respondsToSelector:selector]) {
+        return;
+    }
+    if (class_addMethod([delegate class], selector, (IMP)dock_menu_for, "@@:@")) {
+        mac_log(@"Dock menu: offers the program's recent files");
+    }
+}
+
+/* "1 Z:\Users\...\Take 3.wav" in the first menu: one of the program's recent files. */
+- (void)noteRecentFilesIn:(NSArray<AMNode *> *)top {
+    NSMutableArray<NSArray *> *found = [NSMutableArray array];
+    NSRegularExpression *numbered = [NSRegularExpression regularExpressionWithPattern:@"^([0-9]{1,2})[ \\t]+(.*[\\\\/:].*)$" options:0 error:NULL];
+    for (AMNode *node in top.firstObject.children) {
+        if ((node.flags & (SHIM_ITEM_SEPARATOR | SHIM_ITEM_SUBMENU)) != 0 || node.commandId == 0 || found.count >= 12) {
+            continue;
+        }
+        NSTextCheckingResult *match = [numbered firstMatchInString:node.title options:0 range:NSMakeRange(0, node.title.length)];
+        if (match == nil) {
+            continue;
+        }
+        NSString *path = [node.title substringWithRange:[match rangeAtIndex:2]];
+        NSRange cut = [path rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"\\/"] options:NSBackwardsSearch];
+        NSString *name = cut.location != NSNotFound ? [path substringFromIndex:cut.location + 1] : path;
+        if (name.length > 0) {
+            [found addObject:@[ name, @(node.commandId) ]];
+        }
+    }
+    if ([found isEqualToArray:self.recentFiles]) {
+        return;
+    }
+    self.recentFiles = found;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    for (NSArray *entry in found) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:entry[0] action:@selector(dockChosen:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = [entry[1] integerValue];
+        [menu addItem:item];
+    }
+    self.dockMenu = found.count > 0 ? menu : nil;
+    mac_log(@"Dock menu: %lu recent files", (unsigned long)found.count); /* the count only, never a name */
+}
+
+- (void)dockChosen:(NSMenuItem *)sender {
+    [NSApp activateIgnoringOtherApps:YES];
+    post_event(SHIM_EVENT_COMMAND, (uint32_t)sender.tag, 0, 0);
 }
 
 /* ---- menu text -> tree ------------------------------------------------- */
@@ -575,7 +693,15 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
         }
         [byMaker[maker] addObject:item];
         [taken addObject:node];
+        /* For Favourites and Recent Plugins. */
+        if (item.commandId != 0) {
+            self.pluginNames[@(item.commandId)] = name;
+            if (self.pluginByName[plugin_key(name)] == nil) {
+                self.pluginByName[plugin_key(name)] = item;
+            }
+        }
     }
+    self.groupedItems = items;
 
     NSMutableArray<AMNode *> *rest = [self items:items without:taken];
     NSMutableArray<AMNode *> *result = [NSMutableArray array];
@@ -622,6 +748,164 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
         self.lastGrouping = summary;
         mac_log(@"%@", summary);
     }
+}
+
+/* ---- favourite and recent plugins --------------------------------------- */
+
+/*
+ * Two lists of Mac plugins by full name, one name per line, in the data
+ * folder: plugin-favorites.txt (chosen by the person: Option held while
+ * choosing a plugin adds it or takes it out) and plugin-recent.txt (the last
+ * ones used, newest first). Both are shown at the top of the menu of the
+ * menu bar that holds the plugins, each item sending the same command as the
+ * plugin's own item. Names, not commands, are kept, because the program
+ * numbers its plugin commands afresh when its list changes.
+ */
+#define RECENT_PLUGINS 10
+#define FAVORITES_MAX 200
+
+static NSString *data_path(NSString *name) {
+    NSString *folder = folder_from("AUDITIONM_DATA_DIR");
+    return folder != nil ? [folder stringByAppendingPathComponent:name] : nil;
+}
+
+static NSMutableArray<NSString *> *names_in(NSString *file) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSString *path = data_path(file);
+    NSString *text = path != nil ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL] : nil;
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSString *name = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (name.length > 0 && name.length < 300 && ![names containsObject:name]) {
+            [names addObject:name];
+        }
+    }
+    return names;
+}
+
+static void keep_names(NSArray<NSString *> *names, NSString *file) {
+    NSString *path = data_path(file);
+    if (path != nil) {
+        NSString *text = names.count > 0 ? [[names componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] : @"";
+        [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    }
+}
+
+static AMNode *note_node(NSString *title) {
+    AMNode *node = [[AMNode alloc] init];
+    node.flags = title.length > 0 ? SHIM_ITEM_DISABLED : SHIM_ITEM_SEPARATOR;
+    node.title = title;
+    node.shortcut = @"";
+    node.children = [NSMutableArray array];
+    return node;
+}
+
+static BOOL holds(NSArray<AMNode *> *items, NSArray<AMNode *> *wanted, int depth) {
+    if (items == wanted) {
+        return YES;
+    }
+    for (AMNode *node in items) {
+        if (depth < 8 && node.children.count > 0 && holds(node.children, wanted, depth + 1)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/* The items for these names that the program has now, in the given order. */
+- (NSMutableArray<AMNode *> *)pluginItemsNamed:(NSArray<NSString *> *)names {
+    NSMutableArray<AMNode *> *items = [NSMutableArray array];
+    for (NSString *name in names) {
+        AMNode *plugin = self.pluginByName[plugin_key(name)];
+        if (plugin != nil) {
+            AMNode *copy = [[AMNode alloc] init];
+            copy.flags = plugin.flags & ~(SHIM_ITEM_SUBMENU | SHIM_ITEM_SEPARATOR);
+            copy.commandId = plugin.commandId;
+            copy.title = plugin.title;
+            copy.shortcut = @"";
+            copy.children = [NSMutableArray array];
+            [items addObject:copy];
+        }
+    }
+    return items;
+}
+
+- (void)addFavoritesTo:(NSMutableArray<AMNode *> *)top {
+    if (self.groupedItems == nil || self.pluginByName.count == 0 || folder_from("AUDITIONM_DATA_DIR") == nil) {
+        return;
+    }
+    AMNode *home = nil;
+    for (AMNode *node in top) {
+        if ((node.flags & SHIM_ITEM_SUBMENU) && holds(node.children, self.groupedItems, 0)) {
+            home = node;
+            break;
+        }
+    }
+    if (home == nil) {
+        return;
+    }
+    NSMutableArray<NSString *> *favorites = names_in(@"plugin-favorites.txt");
+    [favorites sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSMutableArray<AMNode *> *chosen = [self pluginItemsNamed:favorites];
+    if (chosen.count > (NSUInteger)rows_that_fit()) {
+        chosen = [self inParts:chosen];
+    }
+    if (chosen.count == 0) {
+        [chosen addObject:note_node(@"No favourites yet")];
+    }
+    [chosen addObject:note_node(@"")];
+    [chosen addObject:note_node(@"Hold Option while choosing any plugin")];
+    [chosen addObject:note_node(@"to add it here, or to take it out")];
+
+    NSMutableArray<AMNode *> *recent = [self pluginItemsNamed:names_in(@"plugin-recent.txt")];
+    if (recent.count == 0) {
+        [recent addObject:note_node(@"None used yet")];
+    }
+
+    AMNode *favoritesMenu = note_node(@"Favourite Plugins");
+    favoritesMenu.flags = SHIM_ITEM_SUBMENU;
+    favoritesMenu.children = chosen;
+    AMNode *recentMenu = note_node(@"Recent Plugins");
+    recentMenu.flags = SHIM_ITEM_SUBMENU;
+    recentMenu.children = recent;
+    [home.children insertObject:favoritesMenu atIndex:0];
+    [home.children insertObject:recentMenu atIndex:1];
+    [home.children insertObject:note_node(@"") atIndex:2];
+}
+
+/* A Mac plugin was chosen from a menu. NO when the choice was only to change the favourites. */
+- (BOOL)pluginChosen:(NSString *)name {
+    if (([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0) {
+        NSMutableArray<NSString *> *favorites = names_in(@"plugin-favorites.txt");
+        NSUInteger at = [favorites indexOfObjectPassingTest:^BOOL(NSString *other, NSUInteger i, BOOL *stop) {
+          (void)i;
+          (void)stop;
+          return [plugin_key(other) isEqualToString:plugin_key(name)];
+        }];
+        BOOL adding = at == NSNotFound;
+        if (adding && favorites.count < FAVORITES_MAX) {
+            [favorites addObject:name];
+        } else if (!adding) {
+            [favorites removeObjectAtIndex:at];
+        }
+        keep_names(favorites, @"plugin-favorites.txt");
+        mac_log(@"favourite plugins: one %@, %lu now", adding ? @"added" : @"taken out", (unsigned long)favorites.count);
+        self.reshow = YES;
+        return NO;
+    }
+    NSMutableArray<NSString *> *recent = names_in(@"plugin-recent.txt");
+    NSUInteger at = [recent indexOfObject:name];
+    if (at != 0) {
+        if (at != NSNotFound) {
+            [recent removeObjectAtIndex:at];
+        }
+        [recent insertObject:name atIndex:0];
+        while (recent.count > RECENT_PLUGINS) {
+            [recent removeLastObject];
+        }
+        keep_names(recent, @"plugin-recent.txt");
+        self.reshow = YES;
+    }
+    return YES;
 }
 
 /* ---- tree -> menu bar -------------------------------------------------- */
@@ -967,19 +1251,26 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
         return; /* the Mac driver makes the menu bar when the first window shows; the timer retries */
     }
 
+    BOOL again = self.reshow;
     pthread_mutex_lock(&menu_lock);
     sequence = pending_sequence;
-    if (sequence != applied_sequence && pending_text != NULL) {
+    if ((sequence != applied_sequence || again) && pending_text != NULL) {
         text = [[NSString alloc] initWithBytes:pending_text length:pending_length encoding:NSUTF8StringEncoding];
     }
     pthread_mutex_unlock(&menu_lock);
-    if (sequence == applied_sequence) {
+    self.reshow = NO;
+    if (sequence == applied_sequence && (!again || text == nil)) {
         return;
     }
 
     NSMutableArray<AMNode *> *nodes = text != nil ? [[self parse:text] mutableCopy] : [NSMutableArray array];
     [self loadPluginMakers];
+    self.pluginNames = [NSMutableDictionary dictionary];
+    self.pluginByName = [NSMutableDictionary dictionary];
+    self.groupedItems = nil;
+    [self noteRecentFilesIn:nodes];
     [self groupPluginsIn:nodes under:@"menu bar"];
+    [self addFavoritesTo:nodes];
     [self followMacHabits:nodes];
     self.syncing = YES;
     @try {
@@ -1004,6 +1295,10 @@ static NSUInteger shared_start(NSArray<NSString *> *names) {
         pthread_mutex_lock(&popup_lock);
         self.popupRequest.command = (uint32_t)sender.tag;
         pthread_mutex_unlock(&popup_lock);
+        return;
+    }
+    NSString *plugin = self.pluginNames[@(sender.tag)];
+    if (plugin != nil && ![self pluginChosen:plugin]) {
         return;
     }
     post_event(SHIM_EVENT_COMMAND, (uint32_t)sender.tag, 0, 0);
@@ -1219,7 +1514,7 @@ static BOOL ask_native_part(NSString *command) {
     }
     NSString *line = [NSString stringWithFormat:@"launcher\t%@\n", command];
     const char *bytes = line.UTF8String;
-    int fd = open([folder stringByAppendingPathComponent:@"req"].fileSystemRepresentation, O_WRONLY | O_NONBLOCK);
+    int fd = open([folder stringByAppendingPathComponent:@"req"].fileSystemRepresentation, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return NO;
     }
@@ -1287,6 +1582,7 @@ static BOOL ask_native_part(NSString *command) {
     NSMenuItem *fontItem = [[NSMenuItem alloc] initWithTitle:@"Font in Dialogs and Lists" action:NULL keyEquivalent:@""];
     fontItem.submenu = fonts;
     [options addItem:fontItem];
+    [options addItem:[self switchTitled:@"Sharper Text (Experimental, Retina Screens)" file:@".sharper-text" tickedWhenAbsent:NO]];
     [options addItem:[self switchTitled:@"Detailed Audio Logging" file:@".detailed-logging" tickedWhenAbsent:NO]];
     [options addItem:[NSMenuItem separatorItem]];
     NSMenuItem *note = [[NSMenuItem alloc] initWithTitle:@"Changes apply the next time AuditionM opens" action:NULL keyEquivalent:@""];
@@ -1753,6 +2049,10 @@ static NTSTATUS shim_open_cancel(void *args) {
       request = open_requests[@(token)];
       pthread_mutex_unlock(&open_lock);
       [request.panel cancel:nil];
+      /* Nobody will ask for the answer now; the panel's own completion keeps its reference. */
+      pthread_mutex_lock(&open_lock);
+      [open_requests removeObjectForKey:@(token)];
+      pthread_mutex_unlock(&open_lock);
     });
     return STATUS_SUCCESS;
 }
@@ -1800,7 +2100,10 @@ static NTSTATUS shim_open_cancel(void *args) {
     /* Windows counts down from the top left of the main screen, the Mac up from its bottom left. */
     NSRect mainScreen = NSScreen.screens.firstObject.frame;
     NSSize size = menu.size;
-    NSPoint at = NSMakePoint(request.x, NSMaxY(mainScreen) - request.y);
+    /* With Sharper Text, Wine counts the screen's pixels, of which a Retina screen has two per point. */
+    const char *scaled = getenv("AUDITIONM_PIXELS_PER_POINT");
+    CGFloat per = scaled != NULL && atof(scaled) >= 1.0 && atof(scaled) <= 4.0 ? (CGFloat)atof(scaled) : 1.0;
+    NSPoint at = NSMakePoint(request.x / per, NSMaxY(mainScreen) - request.y / per);
     if (request.flags & SHIM_POPUP_RIGHT) {
         at.x -= size.width;
     } else if (request.flags & SHIM_POPUP_CENTER) {

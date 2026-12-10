@@ -15,7 +15,9 @@
   powershell -ExecutionPolicy Bypass -File tools\package-install.ps1
 #>
 param(
-    [string]$InstallDir = (Join-Path ${env:ProgramFiles(x86)} 'Adobe\Audition 1.5'),
+    # 64-bit Windows keeps 32-bit programs in "Program Files (x86)"; 32-bit Windows has only "Program Files".
+    [string]$InstallDir = $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Adobe\Audition 1.5' }
+                            else { Join-Path $env:ProgramFiles 'Adobe\Audition 1.5' }),
     [string]$OutFile = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Audition15-Transfer.zip'),
     [switch]$Force
 )
@@ -60,6 +62,14 @@ try {
     # --- 2. The program folder, exactly as installed -------------------------
     & robocopy.exe $InstallDir "$stage\app" /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying the install folder failed (robocopy exit $LASTEXITCODE)." }
+    # A program of 2004 run without administrator rights has what it writes to
+    # its own folder kept in "VirtualStore" by Windows. Those newer files win.
+    $relative = $InstallDir -replace '^[A-Za-z]:\\', ''
+    $virtualApp = Join-Path $env:LOCALAPPDATA (Join-Path 'VirtualStore' $relative)
+    if (Test-Path -LiteralPath $virtualApp) {
+        & robocopy.exe $virtualApp "$stage\app" /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "Copying the program's VirtualStore files failed (robocopy exit $LASTEXITCODE)." }
+    }
 
     # --- 3. Visual C++ 2003 runtime the program was built against ------------
     $sys32bit = if (Test-Path "$env:WINDIR\SysWOW64") { "$env:WINDIR\SysWOW64" } else { "$env:WINDIR\System32" }
@@ -102,6 +112,20 @@ try {
             Select-Object -First 1
         if ($installKey) { break }
     }
+    # Settings Windows kept in "VirtualStore" for the same reason, as if written where the program meant.
+    foreach ($virtualKey in 'HKCU\Software\Classes\VirtualStore\MACHINE\SOFTWARE\WOW6432Node\Adobe\Audition\1.5',
+                            'HKCU\Software\Classes\VirtualStore\MACHINE\SOFTWARE\Adobe\Audition\1.5') {
+        if (-not (Test-Path ('Registry::' + $virtualKey))) { continue }
+        & reg.exe export $virtualKey "$stage\registry\virtual.tmp" /y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Exporting the VirtualStore settings failed.' }
+        $unicode = [Text.Encoding]::Unicode
+        $virtualText = [IO.File]::ReadAllText("$stage\registry\virtual.tmp", $unicode)
+        $virtualText = $virtualText -replace '(?mi)^\[HKEY_CURRENT_USER\\Software\\Classes\\VirtualStore\\MACHINE\\', '[HKEY_LOCAL_MACHINE\'
+        [IO.File]::WriteAllText("$stage\registry\virtual.tmp", $virtualText, $unicode)
+        Add-RegFile "$stage\registry\hklm.reg" "$stage\registry\virtual.tmp"
+        if ($regFiles -notcontains 'hklm.reg') { $regFiles += 'hklm.reg' }
+    }
+
     $hasInstallRecord = $false
     if ($installKey) {
         & reg.exe export $installKey.Name "$stage\registry\install-record.tmp" /y | Out-Null
@@ -122,9 +146,20 @@ try {
         $unicode = [Text.Encoding]::Unicode
         $text = [IO.File]::ReadAllText($hklmFile, $unicode)
         $body = $text -replace '^Windows Registry Editor Version 5\.00\r?\n', ''
-        if ($body -match '(?m)^\[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\') {
-            $mirror = $body -replace '(?m)^\[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\', '[HKEY_LOCAL_MACHINE\SOFTWARE\'
-            [IO.File]::WriteAllText($hklmFile, $text.TrimEnd() + "`r`n`r`n" + $mirror.TrimStart(), $unicode)
+        # Each key under both paths: from 64-bit Windows the plain path is added,
+        # from 32-bit Windows (plain path only) the WOW6432Node one, which the
+        # Mac's 64-bit Windows layer shows a 32-bit program.
+        $wow = '(?mi)^\[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\'
+        $plain = '(?mi)^\[HKEY_LOCAL_MACHINE\\SOFTWARE\\(?!WOW6432Node\\)'
+        $mirror = ''
+        if ($body -match $wow) {
+            $mirror += ((($body -split '(?m)^(?=\[)') | Where-Object { $_ -match $wow }) -join '') -replace $wow, '[HKEY_LOCAL_MACHINE\SOFTWARE\'
+        }
+        if ($body -match $plain) {
+            $mirror += "`r`n" + (((($body -split '(?m)^(?=\[)') | Where-Object { $_ -match $plain }) -join '') -replace $plain, '[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\')
+        }
+        if ($mirror.Trim()) {
+            [IO.File]::WriteAllText($hklmFile, $text.TrimEnd() + "`r`n`r`n" + $mirror.Trim() + "`r`n", $unicode)
         }
     }
 
@@ -165,7 +200,6 @@ try {
         productVersion = $info.ProductVersion
         fileVersion    = $info.FileVersion
         created        = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        windowsUser    = $env:USERNAME
         installDir     = $InstallDir
         appFiles       = $appFiles.Count
         appBytes       = ($appFiles | Measure-Object Length -Sum).Sum

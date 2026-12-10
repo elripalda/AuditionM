@@ -36,7 +36,9 @@ jobs:
 
       - name: Refuse to build if Windows program files were committed
         run: |
-          if git ls-files | grep -Ei '\.(exe|dll|xfm|flt|cv2|ax|reg|sif)$|Audition15-Transfer'; then
+          # Program files, installers, disc images, archives that could hold
+          # either, and the folders and manifest a transfer package is made of.
+          if git ls-files | grep -Ei '\.(exe|dll|xfm|flt|cv2|ax|reg|sif|ocx|hlp|chm|msi|cab|iso|cdr|dmg|zip|7z|rar)$|Audition15-Transfer|(^|/)Adobe/|Audition 1\.5/|(^|/)manifest\.json$'; then
             echo "::error::Program files or a transfer package are in the repository. Remove them; they must never be uploaded."
             exit 1
           fi

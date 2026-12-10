@@ -1164,7 +1164,8 @@ static intptr_t __cdecl dispatcher(AEffect *fx, int32_t opcode, int32_t index, i
             size = reply.bytes;
             data = malloc(size);
             if (!data) return 0;
-            if (!call(b, AUBR_GET_STATE, 0, 0, NULL, 0, &reply, data, size, &got) || got == 0) {
+            /* Grown again in between: better no settings than settings cut short. */
+            if (!call(b, AUBR_GET_STATE, 0, 0, NULL, 0, &reply, data, size, &got) || got == 0 || got != reply.bytes) {
                 free(data);
                 return 0;
             }
@@ -1190,8 +1191,9 @@ static intptr_t __cdecl dispatcher(AEffect *fx, int32_t opcode, int32_t index, i
 /* Entry point                                                         */
 /* ------------------------------------------------------------------ */
 
+static int winsockReady;
+
 AEffect *__cdecl VSTPluginMain(HostCallback host) {
-    static int winsockReady;
     Bridge *b;
     int inputs = 2, outputs = 2, params = -1;
     int32_t id = 0;
@@ -1259,10 +1261,27 @@ AEffect *__cdecl VSTPluginMain(HostCallback host) {
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
-    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = instance;
         DisableThreadLibraryCalls(instance);
+    } else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
+        /* Unloaded while the program goes on: nothing of this copy may be called or kept open afterwards. */
+        if (g_watchTimer) {
+            KillTimer(NULL, g_watchTimer);
+            g_watchTimer = 0;
+            if (g_watchDialog && IsWindow(g_watchDialog) && !IsWindowVisible(g_watchDialog)) {
+                ShowWindow(g_watchDialog, SW_SHOW);
+            }
+            g_watchDialog = NULL;
+        }
+        if (g_log != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_log);
+            g_log = INVALID_HANDLE_VALUE;
+        }
+        if (winsockReady) {
+            WSACleanup();
+            winsockReady = 0;
+        }
     }
     return TRUE;
 }
