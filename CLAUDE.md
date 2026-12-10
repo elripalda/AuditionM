@@ -661,7 +661,9 @@ program); no picture of Adobe's own windows goes in the repository.
   Drafts for the owner so far: `v1.0.0-rc1` (from `ac54ed1`, tried with
   Audition), `v1.0.0-rc2` after the owner's first report (tried too),
   `v1.0.0-rc3` (from `7c33a7c`, tried), then `v1.0.0`, meant by the owner as
-  the first public release once they publish it themselves.
+  the first public release once they publish it themselves. On the owner's
+  word the rc drafts and the three old "Audition '04" releases were deleted
+  on 2026-12-10, so v1.0.0 is the only release.
 - GitHub allows 5000 API requests an hour per account, and other tools using
   the same account draw on it too. Watch builds sparingly: one request a
   minute, never `gh run watch`. When a call is refused, wait for the reset.
