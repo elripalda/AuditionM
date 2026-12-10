@@ -93,9 +93,15 @@ What it does:
   with a menu bar), reads the whole menu as text lines and hands it to the Mac
   half, which keeps matching items in the Mac menu bar after the application
   menu. Choosing one posts the same `WM_COMMAND` the window's menu would. When
-  a Mac menu is about to show, the Windows half sends the window
-  `WM_INITMENUPOPUP` first, because programs of that time set item states only
-  then; the Mac side waits up to 90 ms for the answer.
+  a menu of the Mac menu bar is about to show, the Windows half sends the
+  window `WM_INITMENUPOPUP` first, for that menu and the menus inside it (not
+  the very long ones, which are plugin lists), because programs of that time
+  set item states only then. The Mac side waits up to 90 ms for the answer,
+  and "nothing changed" is a short answer. A menu inside a menu is not waited
+  for, so moving through submenus stays quick. Once a second the Windows half
+  looks at the menu bar's shape (which menus, how many items each) and reads
+  everything again only when that changed, or every five seconds: a full read
+  is a thousand calls or more with a long plugin list.
 - **No menu strip in the window.** The main window is subclassed and its
   `WM_NCCALCSIZE` answer moved up by the menu bar's height. The menu stays
   attached, so the program keeps working with it.
@@ -107,8 +113,23 @@ What it does:
   application menu posts `WM_CLOSE` to the main window. A command titled
   "Settings..." is also offered in the application menu. The Mac driver's own
   Window menu is hidden when the program has one.
-- **Plugins by maker.** The launcher writes `plugin-groups.txt` (name, maker);
-  a menu holding 24 or more of those names is shown as one submenu per maker.
+- **Plugins by maker.** The launcher writes `plugin-groups.txt` (name, maker).
+  Audition files plugins whose names start with the same word under a submenu
+  named after that word ("UADx" > "Manley" > "Tube Preamp...") and ends each
+  name in dots, so a plugin's name is the titles on the way down put together
+  again. Where a menu holds 24 or more of the Mac's plugins by that reading,
+  it is shown as one submenu per maker, each plugin under its full name; what
+  is not a Mac plugin stays below a line.
+- **The app's own entries** in the AuditionM menu, after the program's
+  Settings: "Plugins..." (choose makers; the launcher rebuilds the stand-ins
+  and the running Audition is told to refresh its list), "Options" (ticks that
+  are the switch files below, and the font; they apply at the next start),
+  "Save a Problem Report..." and "Show Log Files". Plugins and the report are
+  the launcher's work: the Mac half writes `launcher <TAB> --plugins` to the
+  native part's request pipe, and the native part runs it (`runSideCommand`
+  in `AMApp.m`, which accepts those two commands only). Spawning the launcher
+  from inside the Wine process would run it, and the plugin helper it starts,
+  under Rosetta, which lists a different set of plugins.
 - **Title bars** take the colour sampled from the top of each window.
 - **Dock icon**: the app's own, in place of the one in the Windows program.
 - **Open and Insert** show the Mac file window: a five-byte jump at the start
@@ -137,7 +158,8 @@ What it does:
   `WM_DROPFILES` to the main window or the largest window inside it that
   takes dropped files. Which of these Audition needs is not known yet; the
   command titles are from memory of Audition 1.5's menus, and `menu.log` from
-  a real run will show the real ones.
+  a real run will show the real ones. A line `!refresh-effects` in a request
+  is not a file: it has the program's own Refresh Effects List chosen.
 - **Menu items without text** (painted by the program, or pictures) are left
   out of the Mac menus; if one of them is a command of the program, the
   window keeps its own menu strip from then on, so nothing becomes
@@ -149,7 +171,9 @@ colours), `menutext.c` (menu to text), `redirect.c` (the jumps),
 
 Switches, as empty files in the data folder: `.no-shim`, `.keep-window-menu`,
 `.no-title-tint`, `.classic-open-window`, `.classic-popup-menus`,
-`.flat-plugin-list`, `.program-icon`.
+`.flat-plugin-list`, `.program-icon`; for plugins `.all-plugin-variants`,
+`.keep-plugin-dialog`, `.no-plugin-notice`; also `.detailed-logging` and
+`.one-dock-tile`. Most can be ticked under AuditionM > Options.
 The shim writes `shim.log`, and what it read from the menu bar to `menu.log`,
 in the log folder. `shim.log` is written to be read after a user's first run:
 the main window's class and whether it takes dropped files, how the program
@@ -171,8 +195,12 @@ Testing it:
   uploads screenshots as the `shim-shots` artifact. Dispatch with
   `-f tests=shim` to run only this test.
 
-Not yet seen with Audition itself: everything above is verified with the
-stand-in program only.
+Seen with Audition itself on the owner's Mac (1.0.0-rc1): the menus in the
+Mac menu bar with no strip left in the window, the title bar colour, plugin
+windows, and audio through third-party plugins. Not yet reported on from
+there: the Mac file window, right-click menus, files from Finder, and
+everything added after rc1. The stand-in program now lists plugins the way
+Audition was seen to (`MENUAPP_AUDITION_STYLE=1`).
 
 ## Plugin bridge (`bridge/`)
 
@@ -183,34 +211,91 @@ named `main` (never `VSTPluginMain`).
   `.aubridge` text file beside it naming the Audio Unit it stands for. With
   channel and parameter counts in that file it connects only when first used.
   It offers a small panel for the host to embed; opening the panel asks the
-  helper to show the plugin's own window.
+  helper to show the plugin's own window, whose OK, Cancel and Preview buttons
+  press the matching buttons of the host's dialog, which stays hidden.
 - `bridge/mac/aubridge_host.m`: native helper. One Audio Unit per TCP
   connection on 127.0.0.1 (`bridge/protocol.h`). Runs an application event
   loop so it can show plugin windows; `--list` and `--describe` are
   command-line modes used to make the stand-ins.
 - The launcher makes one stand-in per effect Audio Unit in
   `vstplugins/Mac Audio Units` inside the Audition folder, describing each
-  plugin in its own short-lived process with a timeout, four at a time.
+  plugin in its own short-lived process with a timeout, four at a time. At a
+  start it asks macOS for the whole list only when the names and dates in the
+  plugin folders changed, or once a day.
+
+How sound travels, and why:
+
+- Under Wine every `send` and `recv` goes through Wine's server. Measured on
+  GitHub's Mac, a block of sound over the connection took 1.3 to 2.7 ms
+  whatever its size. Audition works in small blocks, so applying an effect to
+  17 seconds of sound was over a thousand such trips: the five seconds of
+  "frozen" the owner saw, with nearly none of it spent in the plugin.
+- So sound goes through memory both sides map (`AUBR_SHARE`, `AubrShared` in
+  the protocol): copy in, raise a number, wait for the helper to raise its
+  own, copy out. No call leaves the process while blocks follow each other.
+  Measured: 0.05 to 0.13 ms a block. The helper watches the number for 30 ms
+  after a block, then waits on the connection again; the stand-in wakes it
+  with one short message (`AUBR_WAKE`).
+- Blocks longer than 16384 frames, and everything that is not sound, still
+  travel over the connection, a block as one message each way (about 0.6 ms).
+  `AUBRIDGE_NO_SHARED=1` forces that way, which the test also runs.
+
+What keeps a plugin from taking Audition down with it:
+
+- Every wait in the stand-in has a time limit (10 s for a block or a setting,
+  15 s to close, 30 s for all settings, 120 s to open a plugin or its
+  window). A plugin that stops answering is given up on: its sound passes
+  through unchanged from then on, the user is told once in a message, and it
+  is not silently started over with none of the settings made.
+- The helper makes, sets up, reads, restores and takes plugins apart on its
+  main thread, where plugins expect it; only audio runs on a connection's
+  thread. A watch ends the helper (exit status 75) when a plugin holds the
+  main thread past its limit, and the launcher (`keep_helper_running`) starts
+  it again, so the other plugins do not stay dead for the session.
+- The helper is kept out of App Nap, and its audio threads run at the highest
+  priority.
+- After OK or Cancel the host's effect dialog stays hidden (shown, it sat
+  there blank while Audition worked on the sound); a small "Applying ..."
+  notice from the helper shows instead when sound goes through clearly faster
+  than it would play. If the dialog still exists once the host is idle, it is
+  shown again.
+
+Logs, both with the time of day: `bridge.log` (helper: `opened ... in N ms`,
+`audio: N blocks of F frames ... inside the plugin`, `slow:`, `stuck:`) and
+`bridge-audition.log` (stand-ins: the block size and sample rate the host
+sets, how long each run of sound took on the Windows side, timeouts). The
+difference between the two is what the trip costs. The launcher keeps the run
+before as `*.1.log`, and the problem report's summary lists these lines.
+
+Tests (`bridge/ci-bridge-test.sh`, `tests=bridge` to run it alone): audio
+through Apple's low-pass filter by both ways, `SPEED` lines for five block
+sizes, and a helper started with `--test-stall` that leaves a block
+unanswered, which the stand-in must give up on (`STALL_OK`).
 
 Learned from real use:
 
 - On the owner's Mac, Effects > VST showed only part of a list of about 1100
   stand-ins. Why is not established; the long menu is laid out in columns, and
-  columns past the screen edge cannot be reached, which would explain it. The
-  Mac menu bar shows a list of any length (tested with 1200) and sorts it by
-  maker.
+  columns past the screen edge cannot be reached, which would explain it. In
+  the Mac menu bar the whole list is there.
 - Many makers ship one plugin as several Audio Units (mono, mono to stereo,
   stereo). Audition files mono-only effects under "Unsupported", so only the
   ones that can run stereo in and out get a stand-in (`layout=` in what
   `--describe` prints; `.all-plugin-variants` in the data folder lists all).
 - Nobody is asked to choose makers any more. `plugin-makers.txt` still limits
-  the list for those who want that (maintenance menu), which also leaves
-  `.makers-by-hand` beside it. A `plugin-makers.txt` without that note is an
-  answer to the old first-start question: it is moved aside once
-  (`plugin-makers.txt.before-1.0`) so it stops limiting the list.
+  the list for those who want that ("Plugins..." in the AuditionM menu, or
+  the maintenance menu), which also leaves `.makers-by-hand` beside it. A
+  `plugin-makers.txt` without that note is an answer to the old first-start
+  question: it is moved aside once (`plugin-makers.txt.before-1.0`) so it
+  stops limiting the list.
 - Some plugins print their own messages to standard output while loading;
   `--describe` writes its answer to a saved copy of standard output.
-- Third-party Audio Units process audio correctly through the bridge.
+- Third-party Audio Units process audio correctly through the bridge (the
+  owner used UADx plugins on rc1).
+- With rc1, applying "UADx dbx 160 Compressor" froze Audition for good, while
+  other UADx plugins worked. The cause is not known: rc1 kept no log of it
+  across the restart. The time limits, the main-thread handling and the logs
+  above were added for this; the next report should name where it stops.
 
 ## Native windows (`mac/app/`)
 
@@ -261,11 +346,14 @@ tint), not a system material, so it looks the same on every macOS version.
 - Data: `~/Library/Application Support/Audition 1.5/` (`prefix/` is the Wine
   prefix, `drives/` backs extra drive letters, `au-cache/` remembers plugins).
 - Logs: `~/Library/Logs/Audition 1.5/` (`launcher.log`, `setup.log`,
-  `bridge.log`, `wine.log` for the last run, `wine.1.log` to `wine.5.log`).
+  `wine.log` for the last run and `wine.1.log` to `wine.5.log`; `shim.log`,
+  `menu.log`, `bridge.log` and `bridge-audition.log`, each with the run
+  before as `*.1.log`).
 - Useful commands (the stub passes arguments to the launcher):
   `--report`, `--import <zip>`, `--install <installer>`, `--no-launch`,
   `--font modern|classic`, `--shim-run <program>`, `--open <file>...` (to
-  the Audition already running),
+  the Audition already running), `--plugins` (the maker chooser, beside the
+  running Audition),
   `--bridge-setup`, `--wine <args>`, `--wine-main <args>`, `--version`.
 - Detailed audio logging: create `.detailed-logging` in the data folder.
 
@@ -324,7 +412,19 @@ Mac app, with every Mac plugin reachable and no visible trace of Wine.
    program passes with the stand-in; which of its ways Audition takes is for
    the owner's test run to show. Dropping a file on the running Dock tile is
    not handled.
-5. Then: sharper text, and whatever the owner's test run turns up.
+5. From the owner's first run with Audition (rc1: "works, looks great, a
+   bit sluggish"): the plugin path made fast and safe against a plugin that
+   hangs, menus without a pause, plugins by maker for Audition's real
+   layout, a quicker start, and the first entries of the app's own in the
+   AuditionM menu. In 1.0.0-rc2.
+6. Asked for by the owner, not built yet: autosave every few minutes into a
+   folder (thinkable as Audition's own "Save Copy As" chosen on a timer while
+   it is idle, with the save window answered for it the way the open window
+   is; needs care around recording, playback and long files); a plugin
+   manager that hides single plugins, not only makers; a settings window in
+   place of the Options menu; more speed in general. What exactly feels slow
+   outside plugins is not known; the logs now carry times to find out.
+7. Then: sharper text, one Dock tile (see "Known behaviour and gaps").
 
 Wine is LGPL: its name may disappear from everyday use, but the credits
 (About window, README) must keep naming it and where its source is.
@@ -346,6 +446,9 @@ Wine is LGPL: its name may disappear from everyday use, but the credits
 - GitHub allows 5000 API requests an hour per account, and other tools using
   the same account draw on it too. Watch builds sparingly: one request a
   minute, never `gh run watch`. When a call is refused, wait for the reset.
+- `-f tests=bridge` or `-f tests=shim` runs one test alone, which is the
+  quick way to try a change on a real Mac. A run can wait ten minutes and
+  more for a machine.
 - GitHub's Apple silicon runners are sometimes out of capacity ("job was not
   acquired by Runner"); rerun. Intel runners do not work: Wine setup hangs.
   The workflow builds on `macos-26`, whose Xcode 26 is the first that can

@@ -22,15 +22,16 @@ run if Windows program files are committed.
 | Opening Audition 1.5, with the registration carried over from the PC | Works |
 | Playback and recording, in Edit View and Multitrack View | Works (the Mac needs an audio input connected to record) |
 | Audition's own effects | Expected to work; not exhaustively tested |
-| Mac Audio Unit effects inside Audition | Works through the plugin bridge, including third-party plugins. Experimental. |
-| A plugin's own window | Opens as a separate Mac window. Passes the automated test with Apple's plugins; third-party plugins not yet confirmed. |
-| Modern dialog and menu font | On by default, switchable. New; some labels may need tuning. |
-| Audition's menus in the Mac menu bar, with no menu strip left in its window | New. Passes the automated test on a Mac with a stand-in program; not yet confirmed with Audition itself. |
-| Title bars in the colour of their window, the app's own icon in the Dock | New, same state. |
-| The Mac's own file window for Open and Insert | New, same state. Hold Option while choosing the command to get the Windows one. |
-| Mac plugins sorted by maker in the Effects menu | New, same state. |
-| Right-click menus as Mac menus | New, same state. Menus that Audition draws itself stay as they are. |
-| Opening a sound or an Audition session from Finder, also while Audition is running | New, same state. |
+| Mac Audio Unit effects inside Audition | Works through the plugin bridge, including third-party plugins. One plugin is known to have frozen Audition; a plugin that stops answering is now given up on after a few seconds instead. |
+| A plugin's own window | Opens as a separate Mac window, with Preview, Cancel and OK. Seen working with third-party plugins. |
+| Modern dialog and menu font | On by default, switchable. |
+| Audition's menus in the Mac menu bar, with no menu strip left in its window | Seen working with Audition on a Mac. |
+| Title bars in the colour of their window, the app's own icon in the Dock | Seen working with Audition on a Mac. |
+| The Mac's own file window for Open and Insert | Passes the automated test on a Mac with a stand-in program; not yet reported on with Audition itself. Hold Option while choosing the command to get the Windows one. |
+| Mac plugins sorted by maker in the Effects menu | Reworked for the way Audition really lists plugins; same state as the line above. |
+| Right-click menus as Mac menus | Same state. Menus that Audition draws itself stay as they are. |
+| Opening a sound or an Audition session from Finder, also while Audition is running | Same state. |
+| Plugins, Options and Save a Problem Report in the AuditionM menu | New. Same state. |
 | A setup window and a launch splash of the app's own, in place of script dialogs | New. Checked from pictures taken on a test Mac; not yet tried on a user's Mac. |
 | An icon that follows the Mac's icon style (default, dark, clear, tinted) on macOS 26 | New. All looks drawn and checked with Apple's own icon tool. |
 
@@ -103,11 +104,18 @@ helper that hosts the real plugin.
 - Many makers ship one plugin several times over: mono, mono to stereo and
   stereo. Audition asks an effect for stereo in and stereo out, so only those
   get a stand-in.
-- The plugins appear under **Effects > VST**, sorted by maker. When the list
-  has changed, the app chooses **Effects > Refresh Effects List** for you.
+- The plugins appear under **Effects > VST**, one submenu per maker. When the
+  list has changed, the app chooses **Effects > Refresh Effects List** for you.
+- **AuditionM > Plugins...** lets you choose which makers' plugins are listed,
+  while Audition is running. A shorter list is quicker to move through.
 - Opening one shows the plugin's own window on the Mac screen, with Preview,
   Cancel, OK and Presets. Audition's own effect dialog is hidden meanwhile.
-- If the helper is not running, a stand-in passes audio through unchanged.
+- While an effect is worked into a stretch of sound, a small "Applying ..."
+  notice shows; Audition itself cannot draw during that time.
+- A plugin that stops answering is given up on after ten seconds: the sound
+  passes through unchanged from there and a message says so. Undo, and choose
+  the plugin again to start it afresh. If the helper is not running at all, a
+  stand-in passes audio through unchanged.
 
 ## Good to know
 
@@ -131,7 +139,9 @@ helper that hosts the real plugin.
 - **The icon** follows System Settings > Appearance > Icon & widget style on
   macOS 26, like Apple's own: white tile by default, dark tile with Dark, and
   the clear and tinted looks. Older systems show the white tile.
-- **Switching a piece off:** each of these is an empty file in
+- **Options:** AuditionM > Options has a tick for most of the pieces below,
+  and the font. A change applies the next time AuditionM opens.
+- **Switching a piece off by hand:** each of these is an empty file in
   `~/Library/Application Support/Audition 1.5`. Make it to switch the piece
   off, delete it to switch it back on, then open the app again.
 
@@ -143,6 +153,7 @@ helper that hosts the real plugin.
   | `.classic-popup-menus` | Right-click menus are drawn the Windows way |
   | `.flat-plugin-list` | Mac plugins in one long list instead of by maker |
   | `.all-plugin-variants` | Mono and mono-to-stereo copies of plugins are listed too |
+  | `.no-plugin-notice` | No "Applying ..." notice while an effect is worked in |
   | `.program-icon` | The Dock shows the icon stored in Audition itself |
   | `.no-shim` | All of the above off: Audition as it looks on Windows |
 
@@ -158,8 +169,10 @@ helper that hosts the real plugin.
 - **Maintenance menu:** hold Option while opening the app to save a problem
   report, switch fonts, choose plugin makers, rebuild the plugin list, import a
   package again, or start over (the old setup is kept as a backup).
-- **Problem reports:** if Audition closes unexpectedly, the app offers to save
-  a report to the Desktop: a zip of the logs plus a short summary.
+- **Problem reports:** AuditionM > Save a Problem Report... puts a zip of the
+  logs on the Desktop and opens a short summary. If Audition closes
+  unexpectedly, the app offers the same. The logs of the run before are kept
+  too, so a freeze can still be read after the app was opened again.
 - **Where things live:** your Audition files and settings are in
   `~/Library/Application Support/Audition 1.5`; logs are in
   `~/Library/Logs/Audition 1.5`. Nothing is written inside the app itself, so

@@ -44,10 +44,17 @@
 
 #define MAX_CHANNELS 8
 
-/* How long the Mac side may take to answer, in milliseconds. */
-#define WAIT_USUAL 20000   /* a setting, a block of sound */
-#define WAIT_SETTINGS 60000 /* all settings at once, a new sample rate */
-#define WAIT_LONG 120000   /* opening a plugin or its window: it may first ask about its licence */
+/*
+ * How long the Mac side may take to answer, in milliseconds. The host cannot
+ * draw or take input while it waits, so these are as short as real plugins
+ * allow: a block of sound takes milliseconds, a heavy plugin's settings a
+ * second or two; only opening one can take long, when it first asks about
+ * its licence.
+ */
+#define WAIT_USUAL 10000    /* a setting, a block of sound */
+#define WAIT_CLOSE 15000    /* taking a plugin apart */
+#define WAIT_SETTINGS 30000 /* all settings at once, a new sample rate */
+#define WAIT_LONG 120000    /* opening a plugin or its window */
 
 /* Frames per channel the shared memory is asked to hold; longer blocks go over the connection. */
 #define SHARED_FRAMES 16384
@@ -250,8 +257,9 @@ static DWORD wait_for(uint32_t op) {
     case AUBR_GET_STATE:
     case AUBR_SET_STATE:
     case AUBR_SET_FORMAT:
-    case AUBR_CLOSE:
         return WAIT_SETTINGS;
+    case AUBR_CLOSE:
+        return WAIT_CLOSE;
     default:
         return usual_wait();
     }
