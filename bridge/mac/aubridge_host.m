@@ -73,6 +73,7 @@ typedef struct {
     uint32_t sharedHandled; /* the last requestSeq answered */
     uint64_t sharedLastNs;  /* when a block last came that way */
     uint64_t sharedBlocks;
+    BOOL runFast;           /* sound is going through faster than it would play */
     char sharedPath[252];   /* the file, until both sides have it open */
     UInt32 testBlocks;      /* blocks seen, for --test-stall */
 } Conn;
@@ -814,10 +815,21 @@ static int write_parts(int fd, struct iovec *parts, int count) {
     return 1;
 }
 
-/* How the helper watches the shared memory for the next block. */
-#define SHARED_SPIN_NS 300000ull     /* look without pause this long after a block, */
-#define SHARED_WATCH_NS 30000000ull  /* then every tenth of a millisecond this long, */
-                                     /* then go back to waiting on the connection */
+/*
+ * How the helper watches the shared memory for the next block: without pause
+ * for a short while after a block, then every tenth of a millisecond, then
+ * back to waiting on the connection.
+ *
+ * While sound is worked in one go (faster than it would play), the next block
+ * follows as soon as the host has dealt with the last, so the look without
+ * pause lasts much longer then. With the short one, a block that comes just
+ * after it ended waits for the next look, the stand-in falls asleep waiting,
+ * and the two can keep missing each other block after block: seen on
+ * GitHub's Mac as one millisecond a block instead of a twentieth of that.
+ */
+#define SHARED_SPIN_NS 300000ull       /* during playback: one busy thread per plugin must not add up */
+#define SHARED_SPIN_FAST_NS 5000000ull /* while sound is worked in one go */
+#define SHARED_WATCH_NS 30000000ull
 
 static inline void relax(void) {
 #if defined(__arm64__) || defined(__aarch64__)
@@ -871,7 +883,7 @@ static int wait_next(Conn *c) {
             }
             return 1;
         }
-        if (idle < SHARED_SPIN_NS) {
+        if (idle < (c->runFast ? SHARED_SPIN_FAST_NS : SHARED_SPIN_NS)) {
             if ((++spins & 255) == 0 && connection_calls(c->fd)) return 1;
             relax();
         } else {
@@ -916,6 +928,11 @@ static void run_block(Conn *c, UInt32 frames, UInt32 nin, UInt32 nout) {
     c->runRenderNs += ended - began;
     if (ended - began > c->runMaxNs) c->runMaxNs = ended - began;
     c->runLastNs = ended;
+    /* Faster than it would play? Judged once a few blocks are in. */
+    if (c->runBlocks >= 8 && c->sampleRate > 0) {
+        double wall = (double)(ended - c->runStartNs) / 1e9;
+        c->runFast = (double)c->runFrames / c->sampleRate > wall * 1.5;
+    }
     notice_after_block(c, ended);
 }
 
@@ -963,6 +980,7 @@ static void end_run(Conn *c) {
     c->runBlocks = c->runFrames = c->runRenderNs = c->runStartNs = c->runLastNs = c->runMaxNs = 0;
     c->runMixedSizes = NO;
     c->runNoticed = NO;
+    c->runFast = NO;
 }
 
 static const char *request_name(uint32_t op) {

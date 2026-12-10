@@ -574,33 +574,41 @@ static int helper_gone(SOCKET s) {
 
 /*
  * Waits until the helper has answered block `seq`. A plugin usually answers
- * within a fraction of a millisecond, so look without pause first, then let
- * other threads run in between, then sleep a millisecond at a time.
+ * within a fraction of a millisecond, so look without pause first. Then, for
+ * as long as a plugin at work on a block can reasonably take, let other
+ * threads run and look again at once: sleeping here, even for a millisecond,
+ * is what makes this side and the helper miss each other block after block.
+ * Only a plugin that takes longer than that is waited for in sleeps, with
+ * the time limit and a look at whether the helper is still there.
  */
+#define SHARED_YIELD_MS 25.0
+
 static int wait_shared(Bridge *b, uint32_t seq) {
     volatile uint32_t *reply = &b->shared->replySeq;
-    DWORD began = 0, now;
+    double began = 0, waited;
     unsigned turns;
 
     for (turns = 0;; turns++) {
         if (*reply == seq) return 1;
-        if (turns < 4000) {
+        if (turns < 2000) {
             YieldProcessor();
-        } else if (turns < 6000) {
-            SwitchToThread();
-        } else {
-            now = GetTickCount();
-            if (!began) began = now;
-            if (now - began > usual_wait()) {
-                WSASetLastError(WSAETIMEDOUT);
-                return 0;
-            }
-            if ((turns & 127) == 0 && helper_gone(b->sock)) {
-                WSASetLastError(WSAECONNRESET);
-                return 0;
-            }
-            Sleep(1);
+            continue;
         }
+        if (began == 0) began = now_ms();
+        waited = now_ms() - began;
+        if (waited < SHARED_YIELD_MS) {
+            SwitchToThread();
+            continue;
+        }
+        if (waited > (double)usual_wait()) {
+            WSASetLastError(WSAETIMEDOUT);
+            return 0;
+        }
+        if ((turns & 63) == 0 && helper_gone(b->sock)) {
+            WSASetLastError(WSAECONNRESET);
+            return 0;
+        }
+        Sleep(1);
     }
 }
 
@@ -1137,18 +1145,29 @@ static intptr_t __cdecl dispatcher(AEffect *fx, int32_t opcode, int32_t index, i
         return 0;
 
     case FX_GET_CHUNK: {
-        /* Ask for the size first, then fetch into a buffer of that size. */
+        /* One request when the settings fit in this much, which they nearly
+           always do; a plugin can take a while to write them down, so asking
+           twice as a rule would double that. */
         AubrReply reply;
-        uint32_t size;
+        uint32_t size = 256 * 1024;
         void *data;
         if (!ptr) return 0;
-        if (!call(b, AUBR_GET_STATE, 0, 0, NULL, 0, &reply, NULL, 0, NULL) || reply.bytes == 0) return 0;
-        size = reply.bytes;
         data = malloc(size);
         if (!data) return 0;
-        if (!call(b, AUBR_GET_STATE, 0, 0, NULL, 0, &reply, data, size, &got) || got == 0) {
+        if (!call(b, AUBR_GET_STATE, 0, 0, NULL, 0, &reply, data, size, &got) || reply.bytes == 0) {
             free(data);
             return 0;
+        }
+        if (reply.bytes > size) {
+            /* Larger than that: once more, with room for all of it. */
+            free(data);
+            size = reply.bytes;
+            data = malloc(size);
+            if (!data) return 0;
+            if (!call(b, AUBR_GET_STATE, 0, 0, NULL, 0, &reply, data, size, &got) || got == 0) {
+                free(data);
+                return 0;
+            }
         }
         free(b->chunk);
         b->chunk = data;
