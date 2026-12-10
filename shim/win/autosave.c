@@ -104,6 +104,15 @@ static BOOL command_seen;
 static int steady, failures, depth_samples;
 static enum busy last_said = IDLE;
 static BOOL stopped, seen_star, said_no_command, said_nothing_new, said_depth;
+/*
+ * Mouse and keyboard. Windows says when somebody last touched them, on a
+ * clock that need not be this program's (under Wine it is the server's). So
+ * that time is never compared with ours: it is looked at once a second, and
+ * what counts is that it changed.
+ */
+static DWORD input_seen, input_changed_at;
+static BOOL input_known, input_ever_changed, touched_by_input;
+
 static UINT_PTR shallowest; /* the highest stack address the main window has answered from */
 static unsigned long deeper;  /* how much deeper than that it answered at the last look */
 
@@ -736,13 +745,31 @@ static void exchange(DWORD now) {
 /* Is the program idle, and is there something to copy?                        */
 /* ------------------------------------------------------------------------ */
 
+/* Once a second: has anybody touched mouse or keyboard since the last look? */
+static void watch_input(DWORD now) {
+    LASTINPUTINFO input;
+
+    input.cbSize = sizeof(input);
+    if (ignore_input || !GetLastInputInfo(&input)) {
+        input_known = FALSE;
+        return;
+    }
+    if (input_known && input.dwTime != input_seen) {
+        input_changed_at = now;
+        input_ever_changed = TRUE;
+        touched_by_input = TRUE;
+    }
+    input_seen = input.dwTime;
+    input_known = TRUE;
+}
+
 static enum busy how_busy(HWND frame, DWORD now) {
     DWORD thread = GetWindowThreadProcessId(frame, NULL);
-    LASTINPUTINFO input;
     GUITHREADINFO gui;
     UINT_PTR depth;
     int sound;
 
+    watch_input(now);
     if (!IsWindowVisible(frame)) {
         return NOT_SHOWN;
     }
@@ -776,8 +803,7 @@ static enum busy how_busy(HWND frame, DWORD now) {
         ((gui.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) || gui.hwndCapture != NULL)) {
         return MID_COMMAND;
     }
-    input.cbSize = sizeof(input);
-    if (!ignore_input && GetLastInputInfo(&input) && input.dwTime != 0 && now - input.dwTime < INPUT_QUIET_MS) {
+    if (input_ever_changed && now - input_changed_at < INPUT_QUIET_MS) {
         return IN_USE;
     }
     if (command_seen && now - last_command_at < INPUT_QUIET_MS) {
@@ -792,17 +818,10 @@ static enum busy how_busy(HWND frame, DWORD now) {
 
 /* Has anybody done anything since the last copy was started? When that cannot be told, yes. */
 static BOOL touched_since_last_copy(void) {
-    LASTINPUTINFO input;
-
     if (command_seen && (LONG)(last_command_at - last_copy_started) > 0) {
         return TRUE;
     }
-    input.cbSize = sizeof(input);
-    if (ignore_input || !GetLastInputInfo(&input)) {
-        return TRUE;
-    }
-    /* A time of 0 is Wine's way of saying that nobody has touched anything yet. */
-    return input.dwTime != 0 && (LONG)(input.dwTime - last_copy_started) > 0;
+    return touched_by_input || !input_known;
 }
 
 /* The menu of the menu bar that holds a command; -1 if none does. */
@@ -894,6 +913,7 @@ static void begin(HWND frame, UINT command, DWORD now) {
     answered = refused = FALSE;
     LeaveCriticalSection(&lock);
     last_copy_started = now;
+    touched_by_input = FALSE;
     flying = TRUE;
     flying_since = now;
     flight_look = idle_without_file_since = size_steady_since = 0;
